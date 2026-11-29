@@ -1,6 +1,6 @@
 [run_params]
-barotropic_dt = 30
-baroclinic_dt = 3600
+barotropic_dt = 8
+baroclinic_dt = 86400
 tracer_interval = 1
 rk_barotr = 2
 case = w92case2
@@ -15,15 +15,20 @@ integration_days = 2
 #integration_years = 5
 
 [grid]
-nx = 96
-ny = 96
+nx = 1536
+ny = 1536
 npz = 30
 
 [gpu_mesh]
+# jax, mpi (GPU-aware point-to-point), or nccl
+halo_backend = jax
+# Slurm node count and total JAX process count
+node = 1
+process = 1
 pdev = 1
-px = 2
-py = 2
+px = 1
+py = 1
 
 [async_io]
-diag_freq = 24
+diag_freq = 0
 async_threads = 8

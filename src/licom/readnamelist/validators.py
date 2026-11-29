@@ -133,9 +133,25 @@ def validate_namelist_class(cls):
         self._require(self.halo >= 0, "halo must be non-negative")
         self._require(self.npz > 0, "npz must be positive")
 
-        # mpi validations
+        # device mesh and Slurm layout
+        self._require(self.halo_backend in ("jax", "mpi", "nccl"),
+                      "halo_backend must be jax, mpi, or nccl")
         self._require(self.px > 0 and self.py > 0, "px, py must be positive")
         self._require(self.pdev > 0, "pdev must be positive")
+        self._require(self.px == self.py, "Rotated cube-face edges require px == py")
+        self._require(6 % self.pdev == 0, "pdev must divide the six cube faces evenly")
+        self._require(
+            self.nx % self.px == 0 and self.ny % self.py == 0,
+            "nx must be divisible by px and ny by py",
+        )
+        self._require(self.node > 0 and self.process > 0, "node and process must be positive")
+        self._require(self.process % self.node == 0, "process must be a multiple of node")
+        self._require(
+            (self.pdev * self.px * self.py) % self.process == 0,
+            "pdev * px * py must be a multiple of process",
+        )
+        # The grid generator uses nx to build both axes of every cube face.
+        self._require(self.nx == self.ny, "Square duogrid faces require nx == ny")
 
     # Attach method to the class
     cls.check_namelist = check_namelist

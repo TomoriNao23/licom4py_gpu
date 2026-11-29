@@ -20,35 +20,46 @@ import time
 # Third-party imports
 import jax
 
-# Local application imports
-from licom.initial import Initial
-from licom.mymodule import Schedule
+from licom.distributed import initialize
+from licom.readnamelist import Namelist
 
 
 @contextlib.contextmanager
 def jax_timer(name: str):
-    """Context manager to time a block of code with JAX synchronization."""
+    """Report elapsed wall time on process zero."""
     t_start = time.perf_counter()
     yield
-    jax.block_until_ready(jax.numpy.array(0))
-    t_end = time.perf_counter()
-    print(f"{name} time: {t_end - t_start:.4f} s")
+    if jax.process_index() == 0:
+        print(f"{name} time: {time.perf_counter() - t_start:.4f} s", flush=True)
 
 
 def main():
-    """LICOM main program entry"""
+    """LICOM main program entry."""
+    distributed = initialize(Namelist.create())
+
+    # Model modules can create JAX arrays during import.
+    from licom.initial import Initial
+    from licom.kernel import GPU_Mesh, native_halo
+    from licom.mymodule import Schedule
 
     with jax_timer("Initial"):
         licom = Initial()
+        jax.block_until_ready((Schedule._state, Schedule._consts))
 
-    devices = jax.devices()
-    print(
-        f"Devices ({len(devices)}): {devices[0].platform.upper()} "
-        f"[{', '.join(str(d) for d in devices)}]"
-    )
+    if jax.process_index() == 0:
+        devices = GPU_Mesh.devices.ravel()
+        print(
+            f"Devices ({len(devices)}): {devices[0].platform.upper()} "
+            f"[{', '.join(str(d) for d in devices)}]", flush=True
+        )
 
     with jax_timer("Schedule.run"):
         Schedule.run(licom.momentum)
+        jax.block_until_ready(Schedule._state)
+
+    native_halo.close()
+    if distributed:
+        jax.distributed.shutdown()
 
 
 if __name__ == "__main__":

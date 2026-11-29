@@ -1,119 +1,207 @@
-# LICOM Makefile - JAX-native ocean model
-# Author  : Chtholly <mengleshan@mail.iap.ac.cn>
-# Updated : 2026-03-19
-AUTHOR  := Chtholly <mengleshan@mail.iap.ac.cn>
-UPDATED := 2026-03-19
+# LICOM under Slurm on DKRZ (NVIDIA) and Huan (Hygon DCU).
+SHELL := /bin/bash
+.DEFAULT_GOAL := run
+.PHONY: all run slurm simulation benchmark _submit _step _submit_benchmark _benchmark \
+        _check_resources _check_grid _check_benchmark field status help install clean version
 
-# ============================================================
-# Directories & paths
-# ============================================================
-CACHE_DIR := .cache
-SRC_LICOM := src/licom/main.py
-SRC_FIELD := src/initial_field/main.py
-NAMELIST  := scripts/namelist
-SCRIPTS   := scripts
+# User settings. NAMELIST may point to any independent case configuration.
+default_namelist := $(or $(LICOM_NAMELIST),scripts/namelist)
+NAMELIST ?= $(default_namelist)
+LICOM_CPUS_PER_TASK ?= $(or $(SLURM_CPUS_PER_TASK),4)
+LICOM_GPU_TYPE ?=
+SHORT_DAYS ?= 1
+LONG_DAYS ?= 2
+ifeq ($(origin BENCHMARK_DIR),undefined)
+BENCHMARK_DIR = logs/benchmark-$(SLURM_JOB_ID)
+else
+export BENCHMARK_DIR
+endif
+export SHORT_DAYS LONG_DAYS
+export LICOM_NAMELIST := $(if $(filter /%,$(NAMELIST)),$(NAMELIST),$(CURDIR)/$(NAMELIST))
 
-# ============================================================
-# Read namelist once (NX PX PY PDEV NP)
-# ============================================================
-_NL       := $(shell python $(SCRIPTS)/read_namelist.py $(NAMELIST))
-_NX       := $(word 1,$(_NL))
-_PX       := $(word 2,$(_NL))
-_PY       := $(word 3,$(_NL))
-_PDEV     := $(word 4,$(_NL))
-_NP       := $(word 5,$(_NL))
-FIELD_FILE := field/duogrid_C$(_NX).npz
+# Site defaults. An explicit LICOM_SITE takes precedence over cluster discovery.
+goals := $(or $(MAKECMDGOALS),run)
+ifneq ($(filter-out help clean version,$(goals)),)
+site := $(shell LICOM_SITE="$(LICOM_SITE)" bash ./env.sh --site)
+ifeq ($(site),)
+$(error Set LICOM_SITE=dkrz or LICOM_SITE=huan)
+endif
+override LICOM_SITE := $(site)
+ifeq ($(site),dkrz)
+gpu_backend := cuda
+gpu_partition := gpu
+cpu_partition := compute
+gpu_gres := gpu
+site_device_limit := 4
+default_account = $(if $(filter cpu,$(JAX_PLATFORMS)),mh0033,mh0033_gpu)
+else
+gpu_backend := rocm
+gpu_partition := aidcu
+cpu_partition := cpu_parallel
+gpu_gres := dcu
+site_device_limit := 8
+endif
+ifneq ($(filter simulation,$(goals)),)
+override JAX_PLATFORMS := cpu
+endif
+JAX_PLATFORMS ?= $(gpu_backend)
+ifeq ($(filter $(JAX_PLATFORMS),$(gpu_backend) cpu),)
+$(error $(site) supports JAX_PLATFORMS=$(gpu_backend) or cpu)
+endif
+LICOM_PARTITION ?= $(if $(filter cpu,$(JAX_PLATFORMS)),$(cpu_partition),$(gpu_partition))
+LICOM_ACCOUNT ?= $(or $(SBATCH_ACCOUNT),$(default_account))
+LICOM_MAX_DEVICES_PER_NODE ?= $(site_device_limit)
+# Re-evaluate an automatically selected interpreter after a backend or mount change.
+ifneq ($(origin LICOM_PYTHON),command line)
+ifeq ($(LICOM_PYTHON),$(LICOM_AUTO_PYTHON))
+LICOM_PYTHON := $(shell LICOM_SITE="$(site)" JAX_PLATFORMS="$(JAX_PLATFORMS)" VENV_DIR="$(VENV_DIR)" bash ./env.sh --python)
+export LICOM_AUTO_PYTHON := $(LICOM_PYTHON)
+endif
+else
+unexport LICOM_AUTO_PYTHON
+endif
+endif
+PYTHON := $(LICOM_PYTHON)
+export LICOM_SITE JAX_PLATFORMS LICOM_PYTHON LICOM_PARTITION LICOM_ACCOUNT LICOM_GPU_TYPE LICOM_CPUS_PER_TASK LICOM_MAX_DEVICES_PER_NODE
+export JAX_ENABLE_X64 ?= 1
+export XLA_PYTHON_CLIENT_ALLOCATOR ?= platform
+export PYTHONUNBUFFERED := 1
+export OMP_NUM_THREADS := 1
+export OPENBLAS_NUM_THREADS := 1
+export MKL_NUM_THREADS := 1
+export NUMEXPR_NUM_THREADS := 1
 
-# ============================================================
-# JAX / Python environment
-# ============================================================
-export JAX_ENABLE_X64            = 1
-export PYTHONPYCACHEPREFIX       = $(PWD)/$(CACHE_DIR)
-export XLA_PYTHON_CLIENT_ALLOCATOR = platform
+# Read validated, named geometry for the application and the Slurm request.
+ifneq ($(filter-out help clean version install native-mpi native-nccl,$(goals)),)
+layout := $(shell "$(PYTHON)" scripts/read_namelist.py --make "$(LICOM_NAMELIST)")
+ifeq ($(strip $(layout)),)
+$(error Could not read the layout from $(LICOM_NAMELIST))
+endif
+$(foreach assignment,$(layout),$(eval $(assignment)))
+endif
+LICOM_HALO_BACKEND ?= $(or $(NAMELIST_HALO_BACKEND),jax)
+export LICOM_HALO_BACKEND
+slurm_mpi := $(if $(filter mpi,$(LICOM_HALO_BACKEND)),pmix_v3,none)
+field_file = field/duogrid_C$(GRID_NX).npz
+ifeq ($(site),dkrz)
+coordinator_port = $(if $(filter-out 1,$(RANKS)),--resv-ports=1)
+endif
+node_resources = --nodes=$(NODES) --cpus-per-task=$(LICOM_CPUS_PER_TASK)
+ifneq ($(JAX_PLATFORMS),cpu)
+node_resources += --gres=$(gpu_gres):$(if $(LICOM_GPU_TYPE),$(LICOM_GPU_TYPE):)$(DEVICES_PER_NODE)
+endif
+model_resources = $(node_resources) --ntasks=$(RANKS) --ntasks-per-node=$(RANKS_PER_NODE)
+# Reserve one task per device. Each benchmark layout starts its own model step.
+benchmark_resources = $(node_resources) --ntasks=$(DEVICES) --ntasks-per-node=$(DEVICES_PER_NODE)
+sbatch_options = --partition="$(LICOM_PARTITION)" $(if $(LICOM_ACCOUNT),--account="$(LICOM_ACCOUNT)") \
+                 --chdir="$(CURDIR)" --output="logs/licom-%j.out" --export=ALL
 
-# ============================================================
-# Targets
-# ============================================================
-.PHONY: all run simulation field _mkdirs _check_field install clean status help version
+# JAX requires the same GPU topology on every host. Levante's gpu partition
+# contains both 40 GB and 80 GB A100s. Slurm's matching OR chooses one type.
+ifeq ($(site)/$(LICOM_PARTITION)/$(JAX_PLATFORMS),dkrz/gpu/cuda)
+ifneq ($(filter-out 1,$(NODES)),)
+ifeq ($(strip $(LICOM_GPU_TYPE)$(SBATCH_CONSTRAINT)),)
+sbatch_options += --constraint='[a100_40|a100_80]'
+endif
+endif
+endif
 
-all: run
+# The batch shell invokes make in the project; every model task loads its site's environment.
+all slurm simulation: run
+ifeq ($(strip $(SLURM_JOB_ID)),)
+run: _submit
+benchmark: _submit_benchmark
+else
+run: _step
+benchmark: _benchmark
+endif
 
-# ── run ─────────────────────────────────────────────────────
-run: _mkdirs _check_field
-	@echo "=========================================="
-	@echo "  Start LICOMpy  [run.default]"
-	@echo "=========================================="
-	@PYTHONPATH=src python $(SRC_LICOM) \
-	    2>logs/error.log | tee logs/console.log
-	@echo "=========================================="
-	@echo "  finished"
-	@echo "=========================================="
+_check_resources:
+	@case "$(LICOM_HALO_BACKEND)" in jax|mpi|nccl) ;; *) echo "Unknown LICOM_HALO_BACKEND" >&2; exit 1 ;; esac
+ifneq ($(LICOM_HALO_BACKEND),jax)
+	@test "$(JAX_PLATFORMS)" = cuda || { echo "Native halo requires NVIDIA CUDA." >&2; exit 1; }
+	@test -r src/native_halo/liblicom_$(LICOM_HALO_BACKEND).so || \
+	    { echo "Build the backend with make native-$(LICOM_HALO_BACKEND)." >&2; exit 1; }
+ifeq ($(LICOM_HALO_BACKEND),mpi)
+	@test "$(RANKS)" = "$(DEVICES)" || { echo "MPI halo requires one process per GPU." >&2; exit 1; }
+endif
+endif
+ifneq ($(JAX_PLATFORMS),cpu)
+	@test $(DEVICES_PER_NODE) -le $(LICOM_MAX_DEVICES_PER_NODE) || \
+	    { echo "$(site) has up to $(LICOM_MAX_DEVICES_PER_NODE) devices/node; the namelist requests $(DEVICES_PER_NODE)." >&2; exit 1; }
+endif
+	@test -z "$$SLURM_JOB_NUM_NODES" || test $(NODES) -le "$$SLURM_JOB_NUM_NODES" || \
+	    { echo "Requested $(NODES) nodes, allocation has $$SLURM_JOB_NUM_NODES." >&2; exit 1; }
 
-# ── simulation ──────────────────────────────────────────────
-simulation: _mkdirs _check_field
-	@echo "=========================================="
-	@echo "  Start LICOMpy  [simulation.cpu]"
-	@echo "=========================================="
-	@XLA_FLAGS=--xla_force_host_platform_device_count=$(_NP) PYTHONPATH=src python $(SRC_LICOM) \
-	    2>logs/error.log | tee logs/console.log
-	@echo "=========================================="
-	@echo "  finished"
-	@echo "=========================================="
+_check_grid:
+	@test -r "$(field_file)" || { echo "Missing $(field_file). Run make field NAMELIST='$(NAMELIST)'." >&2; exit 1; }
 
-_check_field:
-	@if [ ! -f "$(FIELD_FILE)" ]; then \
-	    echo "[run] $(FIELD_FILE) not found, running make field ..."; \
-	    $(MAKE) field || { echo "[run] ERROR: make field failed"; exit 1; }; \
-	fi
+_submit: _check_resources
+	@mkdir -p logs
+	sbatch $(sbatch_options) $(model_resources) --job-name=licom_jax \
+	    --wrap='exec env -u MAKEFLAGS -u MFLAGS make _step'
 
-_mkdirs:
-	@mkdir -p $(CACHE_DIR) logs field
+_check_benchmark:
+	@test "$(LICOM_HALO_BACKEND)" != mpi || { echo "This layout benchmark includes a single process driving all GPUs. MPI halo requires one process per GPU." >&2; exit 1; }
+	@test "$(JAX_PLATFORMS)" != cpu && test $(NODES) -eq 1 && test $(DEVICES) -ge 2 || \
+	    { echo "The benchmark requires one node and at least two GPUs; check node, pdev, px and py in $(NAMELIST)." >&2; exit 1; }
 
-# ── field ────────────────────────────────────────────────────
-field: _mkdirs
-	@echo "=========================================="
-	@echo "  Generating field  C$(_NX)"
-	@echo "=========================================="
-	@cd field && \
-	    python ../$(SRC_FIELD) \
-	        --nx $(_NX)\
-	        2>../logs/field_error.log | cat
-	@echo "=========================================="
-	@echo "  Field generation finished"
-	@echo "=========================================="
+_submit_benchmark: _check_resources _check_benchmark
+	@mkdir -p logs
+	sbatch $(sbatch_options) $(benchmark_resources) --job-name=licom_bench \
+	    --wrap='exec env -u MAKEFLAGS -u MFLAGS make _benchmark'
 
-# ── utilities ────────────────────────────────────────────────
-install:
-	@pip install -e src/licom/
+ifeq ($(JAX_PLATFORMS),cpu)
+_step: export XLA_FLAGS := $(strip $(XLA_FLAGS) --xla_force_host_platform_device_count=$(DEVICES_PER_RANK))
+endif
+_step: export PYTHONPATH := $(CURDIR)/src$(if $(PYTHONPATH),:$(PYTHONPATH))
+_step: _check_resources _check_grid
+	srun --mpi=$(slurm_mpi) $(coordinator_port) --exact --kill-on-bad-exit=1 --distribution=block:block $(model_resources) \
+	    bash -c 'source ./env.sh && exec "$$LICOM_PYTHON" -u src/licom/main.py'
 
-clean:
-	@rm -rf $(CACHE_DIR)
-	@find . -name "*.pyc" -delete
-	@find . -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
-	@rm -rf logs/*
-	@echo "Cleanup complete"
+_benchmark: _check_resources _check_benchmark _check_grid
+	source ./env.sh && "$(PYTHON)" scripts/benchmark.py --namelist "$(NAMELIST)" \
+	    --short-days "$(SHORT_DAYS)" --long-days "$(LONG_DAYS)" --output "$(BENCHMARK_DIR)"
+
+.PHONY: native-mpi native-nccl
+native-mpi native-nccl:
+	@test "$(site)" = dkrz || { echo "Native halo build requires the DKRZ CUDA environment." >&2; exit 1; }
+	export LICOM_HALO_BACKEND=$(@:native-%=%) && source ./env.sh && bash src/native_halo/build.sh "$$LICOM_HALO_BACKEND"
+
+field:
+	@mkdir -p field
+	source ./env.sh && cd field && "$$LICOM_PYTHON" ../src/initial_field/main.py --nx $(GRID_NX)
+	@test -s "$(field_file)"
 
 status:
-	@echo "Author  : $(AUTHOR)"
-	@echo "Updated : $(UPDATED)"
-	@echo "Python  : $$(python --version)"
-	@echo "JAX     : $$(python -c 'import jax; print(jax.__version__)')"
-	@echo "Devices : $$(python -c 'import jax; print(jax.devices())')"
-	@echo "Grid    : C$(_NX)  PX=$(_PX) PY=$(_PY) PDEV=$(_PDEV) NP=$(_NP)"
+	@echo "Namelist $(LICOM_NAMELIST), halo backend $(LICOM_HALO_BACKEND)"
+	@echo "C$(GRID_NX), mesh (tile,x,y)=($(MESH_PDEV),$(MESH_PX),$(MESH_PY)); $(DEVICES) devices"
+	@echo "$(site) / $(LICOM_PARTITION) / $(JAX_PLATFORMS): $(model_resources)"
+	@source ./env.sh && "$$LICOM_PYTHON" -c 'import sys, jax; print(sys.executable, sys.version.split()[0], "JAX", jax.__version__)'
 
 help:
-	@echo "Usage: make [target]"
-	@echo ""
-	@echo "Targets:"
-	@echo "  run            Run LICOMpy on GPU"
-	@echo "  simulation     Run LICOMpy on CPU (simulate multiple devices)"
-	@echo "  field          Generate initial field file"
-	@echo "  install        pip install -e src/licom/"
-	@echo "  clean          Remove cache, pyc, logs"
-	@echo "  status         Show Python/JAX/device info"
-	@echo "  version        Print version"
+	@echo "make run | slurm      Submit a model job, or start a step in the current allocation"
+	@echo "make benchmark        Compare layouts in the same allocation (SHORT_DAYS=1 LONG_DAYS=2)"
+	@echo "make native-mpi | native-nccl   Build an optional CUDA halo transport"
+	@echo "make simulation       Run the namelist layout on logical CPU devices"
+	@echo "make field | status   Generate the grid or inspect the configuration"
+	@echo "Set LICOM_SITE=dkrz|huan to override detection. Override NAMELIST or LICOM_* per job."
+
+VENV_DIR ?= $(CURDIR)/.venv
+UV ?= /sw/bin/uv
+BASE_PYTHON ?= /sw/spack-levante/python-3.12.9-2dd4cn/bin/python3
+JAX_VERSION ?= 0.12.1
+install:
+ifeq ($(site),dkrz)
+	@test -x "$(VENV_DIR)/bin/python" || "$(UV)" venv --python "$(BASE_PYTHON)" "$(VENV_DIR)"
+	"$(UV)" pip install --python "$(VENV_DIR)/bin/python" 'jax[cuda12]==$(JAX_VERSION)'
+else
+	@source ./env.sh && "$$LICOM_PYTHON" -c 'import jax; print("Site JAX", jax.__version__)'
+endif
+
+clean:
+	$(RM) -r .cache
+	find src scripts -type d -name __pycache__ -prune -exec rm -r {} +
 
 version:
 	@echo "LICOM 0.2.0 (JAX-native)"
-	@echo "Author  : $(AUTHOR)"
-	@echo "Updated : $(UPDATED)"

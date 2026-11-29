@@ -7,6 +7,9 @@ Created: 2026-03-14
 Updated: 2026-03-15
 """
 
+# Standard library imports
+import os
+
 # Third-party imports
 import jax
 import jax.numpy as jnp
@@ -44,6 +47,11 @@ class GPU_Mesh:
         # eliminating the need for extra fallback branches. pdev, px, py are controlled by the namelist,
         # so even a single-device setup maps cleanly to (1, 1, 1).
         n_mesh = cls.pdev * cls.px * cls.py
+        if namelist.process > 1 and len(devices) != n_mesh:
+            raise ValueError(
+                f"Distributed JAX exposes {len(devices)} devices across "
+                f"{jax.process_count()} processes, but the mesh requires {n_mesh}."
+            )
         if len(devices) < n_mesh:
             raise ValueError(
                 f"Not enough JAX devices: need pdev*px*py={n_mesh}, "
@@ -66,4 +74,6 @@ class GPU_Mesh:
             cls.npz,
             cls.ntile,
         )
-        Communication.configure(cls.halo, cls.nx_local, cls.ny_local, cls.mesh)
+        backend = os.environ.get("LICOM_HALO_BACKEND") or namelist.halo_backend
+        Communication.configure(cls.halo, cls.nx_local, cls.ny_local, cls.mesh, backend,
+                                node_count=namelist.node)

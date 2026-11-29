@@ -7,6 +7,10 @@ lib/lib/libfms_unified.so
 lib/libduogrid_coordinate.dylib
 lib/libduogrid_coordinate.so
 
+# Locally built native halo libraries and in-progress linker output
+/src/native_halo/liblicom_*.so
+/src/native_halo/.liblicom_*
+
 
 # Fortran compiled files
 *.o
@@ -303,9 +307,3 @@ $RECYCLE.BIN/
 *.backup
 *.old
 *.orig
-
-# Test files
-test_*
-*_test.*
-tests/
-Tests/

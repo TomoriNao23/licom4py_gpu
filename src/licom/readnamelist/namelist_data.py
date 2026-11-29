@@ -46,10 +46,14 @@ class Namelist(TimeConfig, LoaderMixin):
     npz: int = field(default=1, metadata={"section": namelist_local[2]})
     halo: int = field(default=1, metadata={"section": namelist_local[2]})
 
-    # mesh section
+    # mesh section (process is the total number of Slurm tasks across all nodes)
     pdev: int = field(default=1, metadata={"section": namelist_local[3]})
     px: int = field(default=1, metadata={"section": namelist_local[3]})
     py: int = field(default=1, metadata={"section": namelist_local[3]})
+
+    halo_backend: str = field(default="jax", metadata={"section": namelist_local[3]})
+    node: int = field(default=1, metadata={"section": namelist_local[3]})
+    process: int = field(default=1, metadata={"section": namelist_local[3]})
 
     # computed once after init
     _io_layout: Tuple[int, int] = field(init=False, repr=False)

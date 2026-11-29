@@ -18,6 +18,28 @@ from licom.kernel.cube import ext_scalar, ext_vector
 from licom.operators import AGrid, Poly, Remap
 
 
+# The local axis includes three halo cells on each side. In paired A100 runs,
+# concatenation was faster from 384 interior cells along the updated direction.
+_EDGE_HALO = 3
+_CONCAT_MIN_INTERIOR = 384
+
+
+def _add_edge_band(field, correction, *, axis, start):
+    """Add a contiguous correction and retain the original cells outside its band."""
+    length = field.shape[axis]
+    stop = start + correction.shape[axis]
+    leading_axes = (slice(None),) * axis
+    band = leading_axes + (slice(start, stop),)
+    if length - 2 * _EDGE_HALO < _CONCAT_MIN_INTERIOR:
+        return field.at[band].add(correction)
+
+    before = field[leading_axes + (slice(None, start),)]
+    pieces = [before, field[band] + correction]
+    if stop < length:
+        pieces.append(field[leading_axes + (slice(stop, None),)])
+    return jnp.concatenate(pieces, axis=axis)
+
+
 def get_celerity(h, dzph_x, dzph_y):
     """Calculate the shallow-water gravity wave speed (celerity) on C-grid edges."""
     hx, hy = Poly.scalar_xy(h)
@@ -31,7 +53,8 @@ def get_vel_vis_2d(celerity_x, celerity_y, h, u, v):
     he, hw, hn, hs = Poly.vector(h)
     vel_vis_x_core = 4.9 / celerity_x[:, 3:-2, :] * (he[:, 2:-3, :] - hw[:, 3:-2, :])
     vel_vis_y_core = 4.9 / celerity_y[:, :, 3:-2] * (hn[:, :, 2:-3] - hs[:, :, 3:-2])
-    return u.at[:, 3:-2, :].add(vel_vis_x_core), v.at[:, :, 3:-2].add(vel_vis_y_core)
+    return (_add_edge_band(u, vel_vis_x_core, axis=1, start=3),
+            _add_edge_band(v, vel_vis_y_core, axis=2, start=3))
 
 
 def flux_calculation(h0, ub_cx, vb_cy, dzph_x, dzph_y):
@@ -43,8 +66,8 @@ def flux_calculation(h0, ub_cx, vb_cy, dzph_x, dzph_y):
     flux_hu = dzph_x * ub_cx
     flux_hv = dzph_y * vb_cy
 
-    flux_hu = flux_hu.at[:, 1:, :].add(core_hx * ub_cx[:, 1:, :])
-    flux_hv = flux_hv.at[:, :, 1:].add(core_hy * vb_cy[:, :, 1:])
+    flux_hu = _add_edge_band(flux_hu, core_hx * ub_cx[:, 1:, :], axis=1, start=1)
+    flux_hv = _add_edge_band(flux_hv, core_hy * vb_cy[:, :, 1:], axis=2, start=1)
 
     return flux_hu, flux_hv
 

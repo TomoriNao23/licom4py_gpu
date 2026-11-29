@@ -9,4 +9,12 @@ Updated: 2026-01-07
 """
 
 from .exceptions import InitialError, NamelistError
-from .schedule import Schedule
+
+__all__ = ["InitialError", "NamelistError", "Schedule"]
+
+
+def __getattr__(name):
+    if name == "Schedule":
+        from .schedule import Schedule
+        return Schedule
+    raise AttributeError(name)

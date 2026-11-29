@@ -13,7 +13,7 @@ Description: Global scheduling system for LICOM model execution.
     │    │    ├─ baroclinic()                # 斜压 (TODO)       │  │
     │    │    └─ tracer()                    # 示踪 (TODO)       │  │
     │    └──────────────────────────────────────────────────────┘  │
-    │    auto_unpack + print_global_diag     # 诊断输出           │
+    │    global reductions + rank-0 output     # 诊断输出           │
     └──────────────────────────────────────────────────────────────┘
 
 Author: Chtholly <mengleshan@mail.iap.ac.cn>
@@ -31,14 +31,23 @@ REVISION HISTORY:
 from __future__ import annotations
 
 # Standard library imports
+import os
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 # Third-party imports
 import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.experimental import multihost_utils
+from jax.sharding import NamedSharding, PartitionSpec
 
 # Local application imports
 from licom.duogrid import Dg
 from licom.kernel import GPU_Mesh, auto_pack, auto_unpack, make_spmd_jit
+from licom.mymodule.diag import interior_statistics, print_statistics
 from licom.readnamelist import Namelist, Timer
 
 if TYPE_CHECKING:
@@ -242,72 +251,93 @@ class Schedule:
                 core_fn, cls._state, cls._consts, static_argnums=(2, 3, 4)
             )
 
-    @classmethod
-    def _async_io_and_diag(cls, time_str, momentum, state_futures):
-        """
-        Background task:
-        1. Block and gather sharded arrays from GPU to CPU memory.
-        2. Unpack into momentum object.
-        3. Execute diagnostics and future IO logic on CPU.
-        """
-        # Third-party imports
-        import jax
-        
-        # Gather sharded array to CPU memory (blocks only this background thread)
-        cpu_state = jax.device_get(state_futures)
-        
-        # Unpack NumPy arrays back to momentum object
-        auto_unpack(momentum, STATE_KEYS, cpu_state)
-        
-        # Perform pure-CPU diagnostics (or future IO)
-        momentum.print_global_diag(time_str)
+        # Replicate nine scalars; the full fields remain distributed.
+        def diagnostic(state_fields):
+            return jnp.stack([jnp.stack(row) for row in interior_statistics(state_fields)])
+
+        cls._diag_indices = tuple(STATE_KEYS.index(key) for key in ("h0", "ub", "vb"))
+        cls._diag_fn = jax.jit(
+            diagnostic, out_shardings=NamedSharding(GPU_Mesh.mesh, PartitionSpec())
+        )
 
     @classmethod
-    def _dispatch_async_task(cls, executor, time_prefix, momentum):
-        """Helper to format time and submit async IO/diag task to the background pool."""
-        time_str = f"{time_prefix}: {cls.current_time.prev_dt.strftime('%Y-%m-%d-%H')}"
-        executor.submit(cls._async_io_and_diag, time_str, momentum, cls._state)
+    def _diagnose(cls, prefix, executor, pending):
+        # All processes issue collectives from the integration thread in model order.
+        stats = cls._diag_fn(tuple(cls._state[i] for i in cls._diag_indices))
+        if jax.process_index() == 0:
+            stamp = cls.current_time.prev_dt.strftime("%Y-%m-%d-%H")
+            future = executor.submit(np.asarray, stats.addressable_data(0))
+            pending.append((f"{prefix}: {stamp}", future))
+            while pending and (pending[0][1].done() or len(pending) >= cls.async_threads):
+                label, ready = pending.popleft()
+                print_statistics(label, ready.result())
+        return stats
 
     @classmethod
     def run(cls, momentum: Momentum) -> None:
-        """
-        Execute the full simulation.
+        """Integrate and diagnose at the configured cadence.
 
-        Data flow:
-            cls._state ──→ _jit_fn ──→ cls._state ──→ _jit_fn ──→ ...
-                 ↑            (fori_loop: diag_interval bc steps)      ↓
-              pack (once)                                        async unpack/IO
-
-        - diag_freq=0:  1 JIT dispatch for the entire simulation
-        - diag_freq=24: 1 JIT dispatch per day (24 bc steps each)
+        LICOM_CHUNK_STEPS caps baroclinic steps per dispatch without enabling
+        profiling or changing diagnostic times. LICOM_TIMING_STEPS also caps
+        dispatch length and reports the slowest synchronized process time,
+        excluding diagnostics and synchronization barriers.
         """
-        # Standard library imports
-        import concurrent.futures
-        
         total = cls.total_baroclinic_steps
-        chunk = cls.diag_interval if cls.diag_interval is not None else total
+        diag_chunk = cls.diag_interval if cls.diag_interval is not None else total
 
-        # Start a single-worker thread pool for orderly async IO & diagnostics
-        with concurrent.futures.ThreadPoolExecutor(max_workers=cls.async_threads) as executor:
-            cls._dispatch_async_task(executor, "Initial time", momentum)
+        def step_limit(name):
+            value = os.environ.get(name)
+            if value is None:
+                return None
+            try:
+                limit = int(value)
+            except ValueError:
+                raise ValueError(f"{name} must be a positive integer") from None
+            if limit < 1:
+                raise ValueError(f"{name} must be a positive integer")
+            return limit
 
-            for start in range(0, total, chunk):
-                n = min(chunk, total - start)
+        timed_chunk = step_limit("LICOM_TIMING_STEPS")
+        fixed_chunk = step_limit("LICOM_CHUNK_STEPS")
+        chunk = min(diag_chunk, fixed_chunk or diag_chunk, timed_chunk or diag_chunk)
+        seen_sizes = set()
+        pending = deque()
+        multi = jax.process_count() > 1
 
-                # ── Single JIT dispatch: n bc steps in fori_loop ──
-                # This returns futures immediately
-                with GPU_Mesh.mesh:
-                    cls._state = cls._jit_fn(
-                        cls._state, cls._consts, n, cls._nbb, cls._dtb
-                    )
+        with ThreadPoolExecutor(max_workers=cls.async_threads) as executor:
+            stats = cls._diagnose("Initial time", executor, pending)
+            for interval in range(0, total, diag_chunk):
+                if timed_chunk:
+                    jax.block_until_ready(stats)
+                end = min(interval + diag_chunk, total)
+                for start in range(interval, end, chunk):
+                    n = min(chunk, end - start)
+                    if timed_chunk:
+                        jax.block_until_ready((cls._state, cls._consts))
+                        if multi:
+                            multihost_utils.sync_global_devices("licom_timing_start")
+                        started = time.perf_counter()
+                    with GPU_Mesh.mesh:
+                        cls._state = cls._jit_fn(cls._state, cls._consts, n, cls._nbb, cls._dtb)
+                    if timed_chunk:
+                        jax.block_until_ready(cls._state)
+                        elapsed = time.perf_counter() - started
+                        if multi:
+                            elapsed = np.max(multihost_utils.process_allgather(np.float64(elapsed)))
+                        if jax.process_index() == 0:
+                            phase = "warm" if n in seen_sizes else "first"
+                            print(f"LICOM timing phase={phase} baroclinic_steps={n} "
+                                  f"barotropic_steps={n * cls._nbb} seconds={elapsed:.6f}",
+                                  flush=True)
+                        seen_sizes.add(n)
+                cls.current_time.advance(end - interval)
+                prefix = "Final time" if cls.diag_interval is None else "Time"
+                stats = cls._diagnose(prefix, executor, pending)
 
-                # ── Host-side: advance time + dispatch async IO ──
-                cls.current_time.advance(n)
-                if cls.diag_interval is not None:
-                    cls._dispatch_async_task(executor, "Time", momentum)
+            jax.block_until_ready((cls._state, stats))
+            while pending:
+                label, ready = pending.popleft()
+                print_statistics(label, ready.result())
 
-            # Final diagnostic
-            if cls.diag_interval is None:
-                cls._dispatch_async_task(executor, "Final time", momentum)
-            
-            # The context manager automatically waits for all async threads to complete before exiting
+        # The momentum object exposes the completed state on all processes.
+        auto_unpack(momentum, STATE_KEYS, cls._state)

@@ -63,7 +63,13 @@ flowchart TB
 
 ##### (2) 功能性缺少netcdf结果输出,添加参考src/licom/mymodule/diag.py,该部分按照异步多线程交由host侧处理
 
-##### (3) 通信部分代码位于src/licom/kernel/communication.py和cube.py.提供ext_scalar/ext_vector函数实现halo区交换和boundary_communication函数实现棱线平均.目前通信基于lax.all_gather实现gpu间规约操作.小规模8卡测试表明,有nvlink的全互联GPU节点,对数据打包后单次通信效率可能高于多次点对点通信,但是大规模GPU结果可能相反,故后续可能需要对通信添加lax.ppermute的点对点通信泛型
+##### (3) 立方球网格通信
+
+`src/licom/kernel/face_routes.py` 在配置阶段生成跨面的设备配对和边带索引，`communication.py` 执行交换，`cube.py` 完成旋转、插值及物理面角点处理。C 网格棱线平均只传一行有效值。标量与速度的 halo 使用三层边带，速度的两个分量一起发送。
+
+双卡各持三个完整面时，每张卡直接读取同卡边，一次交换发给另一张卡的六条边。这种布局下，每个完整面的四条 halo 边带分别插值，连同角区一次拼回整面。四卡按 `(pdev, px, py) = (1, 2, 2)` 切分时，每张卡在六个面上各持一个象限。程序在配置阶段求出边带和角区的来源及方向，运行时用一次 `lax.all_to_all` 把边带和所需的角区直接送给目标设备。立方体物理顶点按原来的插值规则处理。
+
+其余 `2×2` 切分和九卡 `(1, 3, 3)` 先合并收集跨面边带。每个面沿两个方向至少分三块且总卡数超过九张时，按相邻设备分批交换跨面边带。这些布局随后沿东西、南北依次传边带，并在第二次交换中传播角区。
 
 
 
@@ -115,3 +121,79 @@ make -j4
 make field
 make
 ```
+
+#### DKRZ 和 Huan 的 Slurm 运行配置
+
+在项目根目录运行。`env.sh` 负责选择站点并加载运行环境，Makefile 集中设置分区、账户和资源申请。登录节点执行 `make run` 会提交作业，已有 allocation 中执行同一条命令会启动 `srun`。默认 JAX 与可选 NCCL 后端使用 `--mpi=none`，GPU-aware MPI 后端使用 `--mpi=pmix_v3`。多进程通过 `jax.distributed.initialize` 建立通信。在 DKRZ，Makefile 为每个多进程 Slurm 步骤预留协调器端口。随项目提供的 `scripts/namelist` 默认在单节点用一个进程运行 C1536，使用一张卡。运行其他布局时用 `make run NAMELIST=路径` 选择配置。
+
+| 站点 | 加速器环境 | GPU 分区 / GRES | CPU 模拟分区 |
+|---|---|---|---|
+| `dkrz`（Levante） | 项目 `.venv`、JAX CUDA | `gpu` / `gpu`，默认账户 `mh0033_gpu` | `compute`，默认账户 `mh0033` |
+| `huan`（海光） | GCC 13.1.0、`/opt/dtk/env.sh`、`~/jax_041` | `aidcu` / `dcu` | `cpu_parallel` |
+
+站点自动识别，也可以在 source 或 make 前设置 `export LICOM_SITE=dkrz` 或 `export LICOM_SITE=huan`。`make status` 显示当前配置。交互使用项目 Python 时，执行 `source ./env.sh`。覆盖分区、卡型或每进程 CPU 数可分别设置 `LICOM_PARTITION`、`LICOM_GPU_TYPE`、`LICOM_CPUS_PER_TASK`。
+
+`scripts/namelist` 的 `[gpu_mesh]` 中，`node` 表示物理节点数，`process` 表示所有节点的进程总数，`pdev × px × py` 表示使用的设备总数。节点间平均分配进程，每个进程管理相同数量的设备。网格生成器用 `nx` 构造正方形面，因此要求 `nx = ny`。跨面旋转连接要求 `px = py`，每个面的边长须能被分块数整除。六个面在 `pdev` 个设备组间均分，可取 `pdev = 1、2、3、6`。
+
+| 运行布局 | node | process | pdev | px | py |
+|---|---:|---:|---:|---:|---:|
+| 1 个进程管理 2 张卡 | 1 | 1 | 2 | 1 | 1 |
+| 2 个进程各管理 1 张卡 | 1 | 2 | 2 | 1 | 1 |
+| 1 个进程管理 4 张卡 | 1 | 1 | 1 | 2 | 2 |
+| 4 个进程各管理 1 张卡 | 1 | 4 | 1 | 2 | 2 |
+| 2 个节点各用 1 个进程、1 张卡 | 2 | 2 | 2 | 1 | 1 |
+| 2 个节点各用 4 个进程、4 张卡 | 2 | 8 | 2 | 2 | 2 |
+| 2 个节点各用 3 张卡，每张卡独占一个完整的面 | 2 | 6 | 6 | 1 | 1 |
+| 8 个节点各用 4 张卡，每张卡负责三个面的子块 | 8 | 32 | 2 | 4 | 4 |
+
+`make run NAMELIST=路径` 运行模式，`make simulation NAMELIST=路径` 在 CPU 上按同一布局验证多进程。已有的网格文件保存在 `field/duogrid_C<分辨率>.npz`。
+
+##### 单节点多卡的长短积分计时
+
+在基础 namelist 中选定单节点、至少两张卡的网格。以下命令对两种进程布局分别执行两次独立积分。短、长积分从相同初始场起步。每个进程布局独立计算 `(T长 − T短) / (长天数 − 短天数)`，单位是秒/模拟日。默认短跑 1 天、长跑 2 天。
+
+```bash
+make benchmark NAMELIST=scripts/namelist SHORT_DAYS=1 LONG_DAYS=2
+```
+
+DKRZ 的 C1536 四进程初始化需要为同节点上的多个进程预留主机内存。可在上述命令前加 `SBATCH_MEM_PER_NODE=100G`，并传入 `LICOM_CPUS_PER_TASK=8`。
+
+一次资源分配内复用同一组卡，两种布局分到相同数量的 CPU 核。每种布局先做一次不计时的单正压步预运行，用于预读运行环境。随后四次正式积分均启动全新的进程，并关闭持久编译缓存。每次计时前预读同一网格。长、短积分使用相同块长，取两者斜压步数的最大公约数，只做初末诊断。两段积分都包含首次 JIT，作差抵消相近的启动和编译开销。独立运行之间仍可能有波动。每段积分时长需要是斜压步长的整数倍，斜压步长需要是正压步长的整数倍。
+
+默认结果目录是 `logs/benchmark-<作业号>/`，也可设置 `BENCHMARK_DIR` 为新的输出目录。目录中分别保留预运行和正式运行的 namelist、日志，以及 `result.json`。`wall_s` 包含模式启动、初始化、积分、诊断及进程退出，计时从当前 allocation 中调用 `make run` 到全部进程结束。`schedule_s` 对应原程序打印的 `Schedule.run time`。`long_minus_short` 给出两种计时各自的差值，`wall_speedup` 等于单进程的整次耗时差除以多进程的整次耗时差。写出结果前，程序按相同模拟时刻比较两种布局下 `h0`、`ub` 和 `vb` 的最大值、最小值和均值。
+
+#### 在 namelist 中选择 halo 通信
+
+`[gpu_mesh]` 中的 `halo_backend` 可取 `jax`、`mpi` 或 `nccl`。默认值为 `jax`。下面的设置在 DKRZ 一个节点上启动四个进程，每个进程绑定一张 GPU。
+
+```ini
+[gpu_mesh]
+node = 1
+process = 4
+pdev = 1
+px = 2
+py = 2
+halo_backend = mpi
+```
+
+在项目目录中编译所选 CUDA 后端一次，随后使用同一个运行入口。将上例的 `node` 改为 2 会在两个节点上各启动两个进程。 DKRZ 的 `gpu` 分区同时提供 40 GB 与 80 GB A100。跨节点默认由 Slurm 挑选同一种型号，以满足 JAX 对节点拓扑的一致性要求。
+
+```bash
+make native-mpi
+make run NAMELIST=scripts/namelist
+```
+
+| halo_backend | 设备和布局 | halo 交换 |
+|---|---|---|
+| `jax` | Huan DCU、DKRZ NVIDIA GPU 或 CPU，各种受支持的网格布局 | 通过 JAX 编译器执行通信，可用一个进程驱动多卡 |
+| `mpi` | DKRZ NVIDIA GPU，每个进程一张卡，`px=py`，`pdev` 取 1、2、3 或 6 | GPU-aware MPI 直接向实际拥有相邻边条和对角块的进程收发 |
+| `nccl` | DKRZ NVIDIA GPU，支持上述面间与面内分解，可单进程多卡或每进程一卡 | 在 JAX 的 CUDA 流上按实际邻居合并 `ncclSend` 和 `ncclRecv`。单节点四卡 `(pdev, px, py) = (1, 2, 2)` 沿用专用集体通信。首次使用前运行 `make native-nccl` |
+
+MPI 在初始化时从立方球拓扑生成两份邻接表。完整 halo 按接收块的方向打包四边和有效对角，物理立方体顶点沿用模型的原值。C-grid 通量同步只打包物理面接缝。每次交换先挂出各邻居的 `MPI_Irecv`，再向每个有数据的远端进程提交一个 `MPI_Isend`，最后用 `MPI_Waitall` 等待完成。同一进程内的块通过 GPU 设备内复制交换数据。NCCL 的邻居路径复用相同的几何打包方案，以设备 ordinal 缓存各 GPU 的收发表，且在本卡复制本地块。节点间 JAX 初始化由 Slurm 和 `jax.distributed.initialize` 完成。
+
+DKRZ 的 `env.sh` 为 MPI 加载 `openmpi/4.1.8-nvhpc-25.3` 和配套的 UCX。MPI 启动时检查线程级别、CUDA 支持和进程顺序，直接收发 GPU 缓冲区。NCCL 版编译使用项目 Python 环境的 CUDA 12 和 NCCL 头文件，`ncclAlltoAll` 需要 NCCL 2.28.3 或更新版本。临时试验也可在 `make run` 命令上指定 `LICOM_HALO_BACKEND`，它优先于 namelist。
+
+
+DKRZ 的 MPI 使用同一个 GPU-aware 点对点插件。单节点多进程时，启动环境默认设置 `UCX_TLS=self,sm,cuda`，使节点内 GPU 消息可以直接通过 CUDA IPC 交换。两个 A100 进程间 36–216 KiB 的消息曾被 UCX 自动路由至 InfiniBand 网卡。单节点单进程保留原始传输设置。
+
+跨节点时，八节点 32 卡（每节点四卡）设置 `UCX_RNDV_THRESH=1M`，其余多节点布局使用 `intra:auto,inter:1M`。节点间仍可使用 InfiniBand。显式设置的 `UCX_TLS` 和 `UCX_RNDV_THRESH` 优先于站点默认。

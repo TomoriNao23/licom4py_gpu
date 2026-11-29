@@ -21,7 +21,6 @@ import os
 import jax.numpy as jnp
 import numpy as np
 from jax import jit
-from jax.sharding import NamedSharding
 
 # Local application imports
 from licom.kernel import Global2Local
@@ -58,11 +57,11 @@ class Duogrid:
         if not os.path.exists(npz_path):
             raise FileNotFoundError(f"Duogrid NPZ file not found: {npz_path}")
 
-        data = np.load(npz_path)
         print(f"Loading pre-padded duogrid from: {npz_path}")
 
         # Use the refactored distribution function
-        cls._distribute_fields(data)
+        with np.load(npz_path) as data:
+            cls._distribute_fields(data)
 
         # Initialize the generated mask and depth fields
         # These functions internally call Global2Local.zeros/array maintaining sharding semantics
@@ -72,12 +71,9 @@ class Duogrid:
         # Local application imports
         from licom.kernel import Cube
 
-        nx_h = cls.nx_local + 2 * cls.halo
-        ny_h = cls.ny_local + 2 * cls.halo
         cls.loc_i_local, cls.loc_j_local = Cube.build_local_indices(
             cls.k2e_loc_i, cls.k2e_loc_j,
-            cls.nx_local, cls.ny_local, nx_h, ny_h,
-            cls.px, cls.py,
+            cls.nx_local, cls.ny_local,
         )
 
         print("Duogrid initialized successfully.")
@@ -139,16 +135,16 @@ class Duogrid:
 
         for name in fields_to_load:
             if name in data:
-                # Explicitly assign to jnp array and partition matching original memory layout
+                # Slice the host field before transferring each addressable shard.
                 setattr(
                     cls,
                     name,
-                    dist_fixed(jnp.array(data[name], dtype=Global2Local.dtype)),
+                    dist_fixed(np.asarray(data[name], dtype=Global2Local.dtype)),
                 )
 
         # Special handling: integer-based index fields
         if "k2e_loc" in data:
-            cls.k2e_loc = dist_fixed(jnp.array(data["k2e_loc"], dtype=jnp.int32))
+            cls.k2e_loc = dist_fixed(np.asarray(data["k2e_loc"], dtype=np.int32))
 
     @classmethod
     def _init_calculations(cls) -> None:
@@ -193,37 +189,9 @@ class Duogrid:
     def _ocean_depth(cls) -> None:
         """Initialize 2D/3D fields related to Ocean topology and depth"""
 
-        # Preallocate correctly sharded GPU memory space natively
-        dzph_init = Global2Local.zeros("2d")
-        kmt_init = Global2Local.zeros("2d")
-        vit_init = Global2Local.zeros("3d")
-
-        # Third-party imports
-        from jax.experimental.shard_map import shard_map
-
-        # Local application imports
-        from licom.kernel import GPU_Mesh
-
-        with GPU_Mesh.mesh:
-            spec_2d = Global2Local.get_spec(dzph_init.shape)
-            spec_3d = Global2Local.get_spec(vit_init.shape)
-
-            def _init_depth_logic(dzph, kmt, vit):
-                # Initialize all bounds/depths to standard constants (dzph=5600, kmt=30, vit=1.0)
-                dzph = dzph.at[:].set(5600.0)
-                kmt = kmt.at[:].set(30.0)
-                vit = vit.at[:].set(1.0)
-                return dzph, kmt, vit
-
-            sharded_fn = shard_map(
-                _init_depth_logic,
-                mesh=GPU_Mesh.mesh,
-                in_specs=(spec_2d, spec_2d, spec_3d),
-                out_specs=(spec_2d, spec_2d, spec_3d),
-                check_rep=False,
-            )
-
-            cls.dzph, cls.kmt, cls.vit = jit(sharded_fn)(dzph_init, kmt_init, vit_init)
+        cls.dzph = Global2Local.full("2d", 5600.0)
+        cls.kmt = Global2Local.full("2d", 30.0)
+        cls.vit = Global2Local.full("3d", 1.0)
         # Fields corresponding to B/C/D grids might be derived via interpolation over stencils, mapped dynamically
         cls.dzph_x = cls.dzph
         cls.dzph_y = cls.dzph

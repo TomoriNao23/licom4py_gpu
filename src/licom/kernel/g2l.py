@@ -12,6 +12,7 @@ from typing import Any, Dict, Tuple
 # Third-party imports
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
@@ -63,8 +64,16 @@ class Global2Local:
         if len(shape) > 0 and shape[0] == cls.ntile:
             spec_list[0] = "tile"
 
+        # Full 3-D fields are laid out as (tile, z, spatial, spatial).
+        # On a small grid the vertical extent can exceed the local tile width.
+        has_vertical = (
+            len(shape) == 4
+            and shape[1] in (cls.npz, cls.npz + 1)
+            and shape[2] >= cls.nx_local
+            and shape[3] >= cls.ny_local
+        )
         found_spatial = 0
-        for i in range(1, len(shape)):
+        for i in range(2 if has_vertical else 1, len(shape)):
             # nx_local is the local width without halo points;
             # arrays with halo will inherently feature a spatial dimension strictly greater than nx_local.
             if shape[i] >= cls.nx_local and found_spatial < 2:
@@ -83,8 +92,9 @@ class Global2Local:
         spec = cls.get_spec(global_data.shape)
         spatial_axes = [i for i, s in enumerate(spec) if s in ("x", "y")]
 
+        sharding = NamedSharding(cls.mesh, spec)
         if len(spatial_axes) != 2:
-            return jax.device_put(global_data, NamedSharding(cls.mesh, spec))
+            return jax.make_array_from_callback(global_data.shape, sharding, global_data.__getitem__)
 
         axis_1, axis_2 = spatial_axes
         nx_h = cls.nx_local + 2 * h
@@ -96,8 +106,6 @@ class Global2Local:
         target_shape[axis_1] = py * nx_h
         target_shape[axis_2] = px * ny_h
         target_shape = tuple(target_shape)
-
-        sharding = NamedSharding(cls.mesh, spec)
 
         def slice_fn(idx):
             slc = list(idx)
@@ -126,29 +134,32 @@ class Global2Local:
         padding = [(0, 0)] * global_data.ndim
         for axis in spatial_axes:
             padding[axis] = (h, h)
-        padded = jnp.pad(global_data, padding, mode="constant", constant_values=0)
+        padded = np.pad(global_data, padding, mode="constant", constant_values=0)
 
         return cls.distribute_pre_padded(padded)
 
     # ---- Convenience Factory Methods ----
 
     @classmethod
-    def zeros(cls, shape_key: str) -> jnp.ndarray:
-        """
-        Create a sharded zeros array with Halo padding initialized based on shape key.
-        Uses the [halo-free] global shape to construct the native zeros array, then dispatches to `distribute`.
-        """
-        # Global shapes (without halo)
-        shapes = {
-            "2d": (cls.ntile, cls.nx, cls.ny),
-            "3d": (cls.ntile, cls.npz, cls.nx, cls.ny),
-            "4d": (cls.ntile, cls.nx, cls.ny, 2, 2),
-            "3d1": (cls.ntile, cls.npz + 1, cls.nx, cls.ny),
-            "3d_agrid": (cls.ntile, cls.nx, cls.ny, 2),
-            "4d_agrid": (cls.ntile, cls.nx, cls.ny, 2, 2),
+    def full(cls, shape_key: str, value) -> jnp.ndarray:
+        """Fill each local shard directly, including its own halo cells."""
+        rows = cls.mesh.shape["y"] * (cls.nx_local + 2 * cls.halo)
+        cols = cls.mesh.shape["x"] * (cls.ny_local + 2 * cls.halo)
+        plane = (cls.ntile, rows, cols)
+        layout = {
+            "2d": (plane, P("tile", "y", "x")),
+            "3d": ((cls.ntile, cls.npz, rows, cols), P("tile", None, "y", "x")),
+            "3d1": ((cls.ntile, cls.npz + 1, rows, cols), P("tile", None, "y", "x")),
+            "4d": (plane + (2, 2), P("tile", "y", "x", None, None)),
+            "3d_agrid": (plane + (2,), P("tile", "y", "x", None)),
+            "4d_agrid": (plane + (2, 2), P("tile", "y", "x", None, None)),
         }
+        shape, spec = layout[shape_key]
+        return jnp.full(shape, value, dtype=cls.dtype, device=NamedSharding(cls.mesh, spec))
 
-        return cls.distribute(jnp.zeros(shapes[shape_key], dtype=cls.dtype))
+    @classmethod
+    def zeros(cls, shape_key: str) -> jnp.ndarray:
+        return cls.full(shape_key, 0)
 
     @classmethod
     def allocate(cls, owner: Any, field_groups: Dict[str, Any]) -> None:

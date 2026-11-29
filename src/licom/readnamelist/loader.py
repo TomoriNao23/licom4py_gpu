@@ -10,6 +10,7 @@ Updated: 2025-09-03
 
 # Standard library imports
 import configparser
+import os
 from dataclasses import MISSING, fields
 from pathlib import Path
 from typing import Any, Optional, Type, Union, get_args, get_origin
@@ -20,6 +21,8 @@ class LoaderMixin:
 
     @classmethod
     def create(cls: Type, path: Optional[Union[str, Path]] = None):
+        if path is None:
+            path = os.environ.get("LICOM_NAMELIST")
         if path is not None:
             return cls._load_from_file(Path(path))
         return cls._load_from_package_file(anchor_file=Path(__file__))

@@ -38,17 +38,8 @@ _SL_N = jnp.s_[..., -_NG:, _NG:-_NG]
 
 
 def cube_rmp(var, coef, loc_i_local, loc_j_local, px, py):
-    """
-    Vectorized JIT-friendly cube remapping for cubed-sphere grids.
-    All runtime dynamic index offsets are eliminated.
-
-    Args:
-        var: Field array with halo points [..., ni+2*ng, nj+2*ng]
-        coef, loc_i_local, loc_j_local: Pre-computed constant index/weight arrays
-        px, py: Grid layout params
-    """
-    # Natively support arbitrary batch dimensions (e.g. nz=30, or packed stacked arrays)
-    # by peeling them off from axis 1 via vmap.
+    """Interpolate the exterior halo strips and extend them into cube vertices."""
+    # Axis 0 holds the local faces; any packed field axes follow it.
     if var.ndim > 3:
         return jax.vmap(cube_rmp, in_axes=(1, None, None, None, None, None), out_axes=1)(
             var, coef, loc_i_local, loc_j_local, px, py
@@ -56,74 +47,62 @@ def cube_rmp(var, coef, loc_i_local, loc_j_local, px, py):
 
     ix = jax.lax.axis_index("x")
     iy = jax.lax.axis_index("y")
+    h = _NG
 
-    # ── High-Performance Pre-offset Interpolation ──────────────────────
-    # Replaces dense einsum and runtime offset calc with raw take_along_axis
-    # directly using pre-computed, zero-overhead host-side local offsets.
+    def edge_inputs(field, strip, region, indices):
+        return field[strip], indices[region], coef[region + (slice(None),)]
 
-    # West edge (ix == 0)
-    var_w = var[..., :, :_NG]
-    loc_w = loc_i_local[_SL_W]
-    new_w = coef[..., _NG:-_NG, :_NG, 0] * jnp.take_along_axis(
-        var_w, loc_w, axis=-2
-    ) + coef[..., _NG:-_NG, :_NG, 1] * jnp.take_along_axis(var_w, loc_w + 1, axis=-2)
-    var = jax.lax.cond(ix == 0, lambda v: v.at[_SL_W].set(new_w), lambda v: v, var)
+    def interpolate(data, index, weights, axis):
+        lo = jnp.take_along_axis(data, index, axis=axis)
+        hi = jnp.take_along_axis(data, index + 1, axis=axis)
+        return weights[..., 0] * lo + weights[..., 1] * hi
 
-    # East edge (ix == px - 1)
-    var_e = var[..., :, -_NG:]
-    loc_e = loc_i_local[_SL_E]
-    new_e = coef[..., _NG:-_NG, -_NG:, 0] * jnp.take_along_axis(
-        var_e, loc_e, axis=-2
-    ) + coef[..., _NG:-_NG, -_NG:, 1] * jnp.take_along_axis(var_e, loc_e + 1, axis=-2)
-    var = jax.lax.cond(ix == px - 1, lambda v: v.at[_SL_E].set(new_e), lambda v: v, var)
-
-    # South edge (iy == 0)
-    var_s = var[..., :_NG, :]
-    loc_s = loc_j_local[_SL_S]
-    new_s = coef[..., :_NG, _NG:-_NG, 0] * jnp.take_along_axis(
-        var_s, loc_s, axis=-1
-    ) + coef[..., :_NG, _NG:-_NG, 1] * jnp.take_along_axis(var_s, loc_s + 1, axis=-1)
-    var = jax.lax.cond(iy == 0, lambda v: v.at[_SL_S].set(new_s), lambda v: v, var)
-
-    # North edge (iy == py - 1)
-    var_n = var[..., -_NG:, :]
-    loc_n = loc_j_local[_SL_N]
-    new_n = coef[..., -_NG:, _NG:-_NG, 0] * jnp.take_along_axis(
-        var_n, loc_n, axis=-1
-    ) + coef[..., -_NG:, _NG:-_NG, 1] * jnp.take_along_axis(var_n, loc_n + 1, axis=-1)
-    var = jax.lax.cond(iy == py - 1, lambda v: v.at[_SL_N].set(new_n), lambda v: v, var)
-
-    # Corners — computed from edge-modified var, applied independently
-    new_sw = jnp.expand_dims(var[..., _NG, :_NG], axis=-2)
-    new_se = jnp.expand_dims(var[..., _NG, -_NG:], axis=-2)
-    new_nw = jnp.expand_dims(var[..., -_NG - 1, :_NG], axis=-2)
-    new_ne = jnp.expand_dims(var[..., -_NG - 1, -_NG:], axis=-2)
-
-    var = jax.lax.cond(
-        (iy == 0) & (ix == 0),
-        lambda v: v.at[..., :_NG, :_NG].set(new_sw),
-        lambda v: v,
-        var,
+    edges = (
+        (jnp.s_[..., :, :h], _SL_W, loc_i_local, -2, ix == 0),
+        (jnp.s_[..., :, -h:], _SL_E, loc_i_local, -2, ix == px - 1),
+        (jnp.s_[..., :h, :], _SL_S, loc_j_local, -1, iy == 0),
+        (jnp.s_[..., -h:, :], _SL_N, loc_j_local, -1, iy == py - 1),
     )
-    var = jax.lax.cond(
-        (iy == 0) & (ix == px - 1),
-        lambda v: v.at[..., :_NG, -_NG:].set(new_se),
-        lambda v: v,
-        var,
-    )
-    var = jax.lax.cond(
-        (iy == py - 1) & (ix == 0),
-        lambda v: v.at[..., -_NG:, :_NG].set(new_nw),
-        lambda v: v,
-        var,
-    )
-    var = jax.lax.cond(
-        (iy == py - 1) & (ix == px - 1),
-        lambda v: v.at[..., -_NG:, -_NG:].set(new_ne),
-        lambda v: v,
-        var,
-    )
+    # Two tile devices each own three complete cubed-sphere faces.
+    if px == py == 1 and var.shape[0] == 3:
+        def complete_edge(strip, region, indices, axis, active):
+            data, index, weights = edge_inputs(var, strip, region, indices)
+            original = jax.lax.slice_in_dim(data, h, data.shape[axis] - h, axis=axis)
+            return jax.lax.cond(
+                active, lambda: interpolate(data, index, weights, axis), lambda: original
+            )
 
+        west, east, south, north = (complete_edge(*edge) for edge in edges)
+
+        def side_column(edge, original, x_boundary):
+            # Cube vertices repeat the nearest row of the remapped west or east edge.
+            low = jnp.where(x_boundary & (iy == 0), edge[..., :1, :], original[..., :h, :])
+            high = jnp.where(
+                x_boundary & (iy == py - 1), edge[..., -1:, :], original[..., -h:, :]
+            )
+            return jnp.concatenate((low, edge, high), axis=-2)
+
+        left = side_column(west, var[..., :, :h], ix == 0)
+        middle = jnp.concatenate((south, var[..., h:-h, h:-h], north), axis=-2)
+        right = side_column(east, var[..., :, -h:], ix == px - 1)
+        return jnp.concatenate((left, middle, right), axis=-1)
+
+    def write_region(field, region, values, active):
+        return jax.lax.cond(active, lambda v: v.at[region].set(values), lambda v: v, field)
+
+    for strip, region, indices, axis, active in edges:
+        data, index, weights = edge_inputs(var, strip, region, indices)
+        var = write_region(var, region, interpolate(data, index, weights, axis), active)
+
+    corners = (
+        (jnp.s_[..., :h, :h], var[..., h, :h], (iy == 0) & (ix == 0)),
+        (jnp.s_[..., :h, -h:], var[..., h, -h:], (iy == 0) & (ix == px - 1)),
+        (jnp.s_[..., -h:, :h], var[..., -h - 1, :h], (iy == py - 1) & (ix == 0)),
+        (jnp.s_[..., -h:, -h:], var[..., -h - 1, -h:], (iy == py - 1) & (ix == px - 1)),
+    )
+    for region, row, active in corners:
+        extended = jnp.expand_dims(row, axis=-2)
+        var = write_region(var, region, extended, active)
     return var
 
 
@@ -164,44 +143,19 @@ class Cube:
     """
 
     @staticmethod
-    def build_local_indices(loc_i, loc_j, nx_local, ny_local, nx_h, ny_h, px, py):
-        """
-        Pre-compute all local index coordinates (local offsets) directly on the host side.
-        This decouples runtime arithmetic like `loc_i_local = loc_i - iy * ny_local` from the `cube_rmp` hot-path.
-        """
-        # Third-party imports
-        import numpy as np
-
-        # Local application imports
+    def build_local_indices(loc_i, loc_j, nx_local, ny_local):
+        """Translate the global remapping indices on each owning device."""
+        from jax.experimental.shard_map import shard_map
         from licom.kernel.g2l import Global2Local
 
-        l_i = np.asarray(loc_i, dtype=np.int32)
-        l_j = np.asarray(loc_j, dtype=np.int32)
+        def local_indices(i, j):
+            i = i.astype(jnp.int32) - jax.lax.axis_index("y") * ny_local
+            j = j.astype(jnp.int32) - jax.lax.axis_index("x") * nx_local
+            return i, j
 
-        ntile = l_i.shape[0]
-        i_local_global = np.zeros_like(l_i)
-        j_local_global = np.zeros_like(l_j)
-
-        for iy in range(py):
-            for ix in range(px):
-                # Apply block-wise offsets
-                y_slc = slice(iy * ny_h, (iy + 1) * ny_h)
-                x_slc = slice(ix * nx_h, (ix + 1) * nx_h)
-
-                # West/East uses loc_i which shifts relative to the y block offset
-                i_local_global[:, y_slc, x_slc] = l_i[:, y_slc, x_slc] - iy * ny_local
-                # South/North uses loc_j which shifts relative to the x block offset
-                j_local_global[:, y_slc, x_slc] = l_j[:, y_slc, x_slc] - ix * nx_local
-
-        spec = Global2Local.get_spec(i_local_global.shape)
-
-        return (
-            jax.device_put(
-                jnp.array(i_local_global),
-                jax.sharding.NamedSharding(Global2Local.mesh, spec),
-            ),
-            jax.device_put(
-                jnp.array(j_local_global),
-                jax.sharding.NamedSharding(Global2Local.mesh, spec),
-            ),
+        specs = (loc_i.sharding.spec, loc_j.sharding.spec)
+        build = shard_map(
+            local_indices, mesh=Global2Local.mesh, in_specs=specs,
+            out_specs=specs, check_rep=False,
         )
+        return jax.jit(build)(loc_i, loc_j)
