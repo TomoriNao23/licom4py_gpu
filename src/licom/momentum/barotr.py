@@ -33,8 +33,8 @@ from .barotr_pure import _step_rk_logic
 #   [0:5]   geometry: dzph_x, dzph_y, rdx, rdy, a_f
 #   [5:12]  cube:     k2e_coef, loc_i_local, loc_j_local, a_c2l, a_l2c, inner, outer
 #
-# _step_rk_logic expects:
-#   consts = (dzph_x, dzph_y, rdx, rdy, a_f, coef, loc_i, loc_j, a_c2l, a_l2c, inner, outer, pax, pxb, whx, pay, pyb, why, wgp)
+#   [12:18] operators:  a_gct, a_sina, rda, c_dy, d_dx, dzph
+# _step_rk_logic receives the packed grid constants followed by the coupling fields.
 # =====================================================================
 
 

@@ -19,7 +19,6 @@ import jax.numpy as jnp
 # Local application imports
 from licom.datatype import MomentumData
 from licom.duogrid import Dg
-from licom.initial.w92_field import initialize_test_velocity_field
 from licom.mymodule.diag import add_diag_methods
 
 
@@ -27,6 +26,9 @@ from licom.mymodule.diag import add_diag_methods
 class Momentum(MomentumData):
 
     def __init__(self, namelist):
+        # Avoid importing Initial while the momentum package is loading.
+        from licom.initial.w92_field import initialize_test_velocity_field
+
         # Call the parent class MomentumData's __init__ method to initialize attributes.
         super().__init__()
 

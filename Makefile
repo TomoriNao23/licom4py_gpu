@@ -64,7 +64,6 @@ endif
 PYTHON := $(LICOM_PYTHON)
 export LICOM_SITE JAX_PLATFORMS LICOM_PYTHON LICOM_PARTITION LICOM_ACCOUNT LICOM_GPU_TYPE LICOM_CPUS_PER_TASK LICOM_MAX_DEVICES_PER_NODE
 export JAX_ENABLE_X64 ?= 1
-export XLA_PYTHON_CLIENT_ALLOCATOR ?= platform
 export PYTHONUNBUFFERED := 1
 export OMP_NUM_THREADS := 1
 export OPENBLAS_NUM_THREADS := 1
@@ -78,6 +77,17 @@ ifeq ($(strip $(layout)),)
 $(error Could not read the layout from $(LICOM_NAMELIST))
 endif
 $(foreach assignment,$(layout),$(eval $(assignment)))
+endif
+# Match the timed ocean runs. Respect user settings and the W92 allocator.
+ifeq ($(IS_OCEAN)/$(JAX_PLATFORMS),1/cuda)
+export XLA_PYTHON_CLIENT_ALLOCATOR ?= default
+ifeq ($(GRID_NX),768)
+ifeq ($(strip $(XLA_CLIENT_MEM_FRACTION)$(XLA_PYTHON_CLIENT_MEM_FRACTION)),)
+export XLA_CLIENT_MEM_FRACTION := 0.94
+endif
+endif
+else
+export XLA_PYTHON_CLIENT_ALLOCATOR ?= platform
 endif
 LICOM_HALO_BACKEND ?= $(or $(NAMELIST_HALO_BACKEND),jax)
 export LICOM_HALO_BACKEND
@@ -99,9 +109,15 @@ sbatch_options = --partition="$(LICOM_PARTITION)" $(if $(LICOM_ACCOUNT),--accoun
 # JAX requires the same GPU topology on every host. Levante's gpu partition
 # contains both 40 GB and 80 GB A100s. Slurm's matching OR chooses one type.
 ifeq ($(site)/$(LICOM_PARTITION)/$(JAX_PLATFORMS),dkrz/gpu/cuda)
+ifeq ($(IS_OCEAN)/$(GRID_NX),1/768)
+ifeq ($(strip $(LICOM_GPU_TYPE)$(SBATCH_CONSTRAINT)),)
+sbatch_options += --constraint=a100_80
+endif
+else
 ifneq ($(filter-out 1,$(NODES)),)
 ifeq ($(strip $(LICOM_GPU_TYPE)$(SBATCH_CONSTRAINT)),)
 sbatch_options += --constraint='[a100_40|a100_80]'
+endif
 endif
 endif
 endif
@@ -117,6 +133,9 @@ benchmark: _benchmark
 endif
 
 _check_resources:
+ifeq ($(IS_OCEAN),1)
+	@test "$(LICOM_HALO_BACKEND)" = jax || { echo "Ocean requires LICOM_HALO_BACKEND=jax." >&2; exit 1; }
+endif
 	@case "$(LICOM_HALO_BACKEND)" in jax|mpi|nccl) ;; *) echo "Unknown LICOM_HALO_BACKEND" >&2; exit 1 ;; esac
 ifneq ($(LICOM_HALO_BACKEND),jax)
 	@test "$(JAX_PLATFORMS)" = cuda || { echo "Native halo requires NVIDIA CUDA." >&2; exit 1; }
@@ -134,7 +153,9 @@ endif
 	    { echo "Requested $(NODES) nodes, allocation has $$SLURM_JOB_NUM_NODES." >&2; exit 1; }
 
 _check_grid:
+ifneq ($(IS_OCEAN),1)
 	@test -r "$(field_file)" || { echo "Missing $(field_file). Run make field NAMELIST='$(NAMELIST)'." >&2; exit 1; }
+endif
 
 _submit: _check_resources
 	@mkdir -p logs
@@ -142,10 +163,15 @@ _submit: _check_resources
 	    --wrap='exec env -u MAKEFLAGS -u MFLAGS make _step'
 
 _check_benchmark:
+ifneq ($(IS_OCEAN),1)
 	@test "$(LICOM_HALO_BACKEND)" != mpi || { echo "This layout benchmark includes a single process driving all GPUs. MPI halo requires one process per GPU." >&2; exit 1; }
 	@test "$(JAX_PLATFORMS)" != cpu && test $(NODES) -eq 1 && test $(DEVICES) -ge 2 || \
 	    { echo "The benchmark requires one node and at least two GPUs; check node, pdev, px and py in $(NAMELIST)." >&2; exit 1; }
+endif
 
+ifeq ($(IS_OCEAN),1)
+benchmark_resources = $(model_resources)
+endif
 _submit_benchmark: _check_resources _check_benchmark
 	@mkdir -p logs
 	sbatch $(sbatch_options) $(benchmark_resources) --job-name=licom_bench \
@@ -159,9 +185,23 @@ _step: _check_resources _check_grid
 	srun --mpi=$(slurm_mpi) $(coordinator_port) --exact --kill-on-bad-exit=1 --distribution=block:block $(model_resources) \
 	    bash -c 'source ./env.sh && exec "$$LICOM_PYTHON" -u src/licom/main.py'
 
+ifeq ($(IS_OCEAN),1)
+export BENCHMARK_DIR
+ocean_benchmark_modes := --modes resident loop --max-error 0
+ifeq ($(GRID_NX)/$(DEVICES)/$(JAX_PLATFORMS),768/1/cuda)
+# A single 80 GB GPU cannot hold the C768 stage temporaries in resident mode.
+ocean_benchmark_modes := --modes loop
+endif
+_benchmark: export PYTHONPATH := $(CURDIR)/src$(if $(PYTHONPATH),:$(PYTHONPATH))
+_benchmark: _check_resources _check_benchmark
+	@mkdir -p "$(BENCHMARK_DIR)"
+	srun --mpi=none --exact --kill-on-bad-exit=1 $(model_resources) \
+	    bash -c 'source ./env.sh && exec "$$LICOM_PYTHON" -u scripts/bench_ocean.py --namelist "$$LICOM_NAMELIST" $(ocean_benchmark_modes) --steps 12 --samples 3 --output "$$BENCHMARK_DIR/ocean.json"'
+else
 _benchmark: _check_resources _check_benchmark _check_grid
 	source ./env.sh && "$(PYTHON)" scripts/benchmark.py --namelist "$(NAMELIST)" \
 	    --short-days "$(SHORT_DAYS)" --long-days "$(LONG_DAYS)" --output "$(BENCHMARK_DIR)"
+endif
 
 .PHONY: native-mpi native-nccl
 native-mpi native-nccl:
@@ -194,7 +234,7 @@ JAX_VERSION ?= 0.12.1
 install:
 ifeq ($(site),dkrz)
 	@test -x "$(VENV_DIR)/bin/python" || "$(UV)" venv --python "$(BASE_PYTHON)" "$(VENV_DIR)"
-	"$(UV)" pip install --python "$(VENV_DIR)/bin/python" 'jax[cuda12]==$(JAX_VERSION)'
+	"$(UV)" pip install --python "$(VENV_DIR)/bin/python" 'jax[cuda12]==$(JAX_VERSION)' netCDF4
 else
 	@source ./env.sh && "$$LICOM_PYTHON" -c 'import jax; print("Site JAX", jax.__version__)'
 endif

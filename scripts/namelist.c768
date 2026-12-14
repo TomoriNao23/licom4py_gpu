@@ -1,0 +1,54 @@
+# make run NAMELIST=scripts/namelist.c768
+[run_params]
+case = ocean
+barotropic_dt = 15
+baroclinic_dt = 300
+hot = false
+mode = auto
+report_every = 24
+
+[time_params]
+start_year = 2115
+start_month = 1
+start_day = 1
+integration_hours = 2
+
+[grid]
+nx = 768
+ny = 768
+npz = 30
+halo = 3
+
+[gpu_mesh]
+halo_backend = jax
+node = 1
+process = 1
+pdev = 2
+px = 1
+py = 1
+
+[output]
+snapshot = ../output/C768_{end}.nc
+
+[input]
+# Relative input paths are resolved under root. Tile numbers are 1 to 6.
+root = /work/mh0033/m301344/licom4_scale/C768
+metrics = duogrid_ocean_full_C768.npz
+vertical = inputdata/vertical_grd.nc
+grid = inputdata/C768/20000101.grid_spec.tile{tile}.nc
+kmt = inputdata/C768/kmt_C768.tile{tile}.nc
+forcing = inputdata/C768/2025-05-30.frc.C768.tile{tile}.nc
+ts = inputdata/C768/2025-05-27.C768.TSinitial.tile{tile}.nc
+
+[physics]
+isopyc_gm = true
+# Horizontal momentum viscosity in m2/s, SST and SSS restoring in days.
+am_hor = 15000
+restoring_days = 10
+# Baroclinic LMARS2 speed in m/s.
+lmars2_speed = 3
+# Isopycnal diffusivity and BF thickness diffusion scale in m2/s.
+iso_ldd97 = true
+iso_bf = true
+ahisop = 1000
+gm_bf_scale = 2000

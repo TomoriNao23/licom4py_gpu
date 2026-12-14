@@ -10,6 +10,16 @@ Updated: 2025-09-03
 
 # Standard library imports
 from datetime import datetime
+from math import isfinite
+
+
+def validate_physics(options):
+    """Validate only parameters consumed by the selected ocean scheme."""
+    for key, value in options.items():
+        if not isfinite(value) or value < 0:
+            raise ValueError(f"{key} must be finite and nonnegative")
+    if options["restoring_days"] == 0:
+        raise ValueError("restoring_days must be positive")
 
 
 def validate_time_params(cls):
@@ -128,6 +138,10 @@ def validate_namelist_class(cls):
             "Barotropic time step must be less than baroclinic time step",
         )
 
+        self._require(self.async_threads > 0, "async_threads must be positive")
+        self._require(self.last_status.strip().lower() in ("", "day", "month", "slice"),
+                      "last_status must be empty, day, month, or slice")
+
         # grid validations
         self._require(self.nx > 0 and self.ny > 0, "nx, ny must be positive")
         self._require(self.halo >= 0, "halo must be non-negative")
@@ -152,6 +166,27 @@ def validate_namelist_class(cls):
         )
         # The grid generator uses nx to build both axes of every cube face.
         self._require(self.nx == self.ny, "Square duogrid faces require nx == ny")
+        if self.case == "ocean":
+            self._require(self.nx in (192, 384, 768) and self.npz == 30 and self.halo == 3,
+                          "Ocean requires C192, C384 or C768, npz=30 and halo=3")
+            self._require(self.node == self.process == self.px == self.py == 1
+                          and self.halo_backend == "jax", "Ocean requires one process and whole faces with JAX halo")
+            self._require(self.rk_barotr == 2 and self.tracer_interval in (None, 1),
+                          "Ocean uses RK2 and one tracer update per baroclinic step")
+            self._require(7200 % self.baroclinic_dt == 0, "baroclinic_dt must divide 7200 seconds")
+            self._require(self._start_datetime.time() == datetime.min.time(), "Ocean starts at midnight")
+            self._require(self.mode in ("auto", "reference", "resident", "loop"), "Unknown ocean stepping mode")
+            self._require(self.report_every >= 0, "report_every must be nonnegative")
+            self._require(bool(self.root.strip()), "Missing [input] root")
+            self._require(not self.hot or self.nx == 192 or self.restart,
+                          f"C{self.nx} hot start needs [input] restart")
+            self._require(not any((self.monthly_output, self.yearly_output, self.last_status,
+                                   self.variable, self.experiment, self.diag_freq)),
+                          "The ocean entry uses [output] snapshot")
+            try:
+                validate_physics(self.ocean_physics)
+            except ValueError as exc:
+                self._require(False, str(exc))
 
     # Attach method to the class
     cls.check_namelist = check_namelist

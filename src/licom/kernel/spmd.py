@@ -20,7 +20,7 @@ REVISION HISTORY:
 import jax
 from jax import jit
 from jax.experimental.shard_map import shard_map
-from jax.sharding import PartitionSpec as P
+from jax.sharding import NamedSharding, PartitionSpec as P
 
 # Local application imports
 from licom.kernel import GPU_Mesh
@@ -35,15 +35,16 @@ def _spec(x):
     return sh.spec if sh is not None else P()
 
 
-def make_spmd_jit(core_fn, state, consts, static_argnums=(2, 3)):
+def make_spmd_jit(core_fn, state, consts, static_argnums=(2, 3), *, replicated_args=0):
     """
     JIT parallel compilation wrapper for distributed processing.
     All grid data is passed explicitly through state/consts — no singleton patching.
 
     Args:
-        core_fn: Pure function, signature (state, consts, *static_args)
+        core_fn: Pure function, signature (state, consts, *replicated_args, *static_args)
         state: Tuple of mutable state arrays (with Sharding layouts)
         consts: Tuple of read-only parameter arrays
+        replicated_args: Number of dynamic, replicated operands following consts
         static_argnums: Which wrapper args are static constants (default: args 2, 3)
     """
     # Extract shard specs for shard_map in/out
@@ -54,23 +55,26 @@ def make_spmd_jit(core_fn, state, consts, static_argnums=(2, 3)):
     state_sh = jax.tree_util.tree_map(_sh, state)
     consts_sh = jax.tree_util.tree_map(_sh, consts)
 
-    def wrapper(s, c, *static_args):
-        def map_fn(s_inner, c_inner):
-            return core_fn(s_inner, c_inner, *static_args)
+    scalar_specs = (P(),) * replicated_args
+    scalar_shardings = (NamedSharding(GPU_Mesh.mesh, P()),) * replicated_args
+
+    def wrapper(s, c, *args):
+        def map_fn(s_inner, c_inner, *scalars):
+            return core_fn(s_inner, c_inner, *scalars, *args[replicated_args:])
 
         sharded_fn = shard_map(
             map_fn,
             mesh=GPU_Mesh.mesh,
-            in_specs=(state_specs, consts_specs),
+            in_specs=(state_specs, consts_specs, *scalar_specs),
             out_specs=state_specs,
             check_rep=False,
         )
-        return sharded_fn(s, c)
+        return sharded_fn(s, c, *args[:replicated_args])
 
     return jit(
         wrapper,
         static_argnums=static_argnums,
-        in_shardings=(state_sh, consts_sh),
+        in_shardings=(state_sh, consts_sh, *scalar_shardings),
         out_shardings=state_sh,
     )
 

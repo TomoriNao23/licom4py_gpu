@@ -14,6 +14,19 @@ from datetime import datetime
 from .timemanager import TimeManager
 
 
+def _selected_products(option, value, aliases):
+    """Normalize the product list once when constructing the namelist."""
+    from licom import NamelistError
+
+    products = set()
+    for token in value.lower().replace(",", " ").split():
+        if token not in aliases:
+            choices = ", ".join(aliases)
+            raise NamelistError(f"[output] {option}: unknown product {token!r}. Choose from {choices} or leave empty.")
+        products.add(aliases[token])
+    return frozenset(products)
+
+
 def time_config_post_init(cls):
     """Decorator: Handle all __post_init__ logic for TimeConfig class"""
     original_post_init = getattr(cls, "__post_init__", None)
@@ -70,6 +83,11 @@ def namelist_post_init(cls):
         self.check_namelist()
 
         # Compute immutable, cached values
+        monthly = _selected_products("monthly_output", self.monthly_output,
+                                     {"day": "day", "month": "mean", "mean": "mean", "slice": "slice"})
+        yearly = _selected_products("yearly_output", self.yearly_output,
+                                    {"year": "mean", "mean": "mean", "slice": "slice"})
+        object.__setattr__(self, "output_products", (monthly, yearly))
         object.__setattr__(
             self,
             "_total_baroclinic_steps",

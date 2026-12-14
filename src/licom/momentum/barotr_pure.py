@@ -13,6 +13,7 @@ REVISION HISTORY:
 import jax.numpy as jnp
 
 # Local application imports
+from licom.constants import GRAVITY
 from licom.kernel import Communication
 from licom.kernel.cube import ext_scalar, ext_vector
 from licom.operators import AGrid, Poly, Remap
@@ -43,18 +44,41 @@ def _add_edge_band(field, correction, *, axis, start):
 def get_celerity(h, dzph_x, dzph_y):
     """Calculate the shallow-water gravity wave speed (celerity) on C-grid edges."""
     hx, hy = Poly.scalar_xy(h)
-    celerity_x = jnp.sqrt(9.8 * (hx + dzph_x))
-    celerity_y = jnp.sqrt(9.8 * (hy + dzph_y))
-    return jnp.maximum(celerity_x, 10.0), jnp.maximum(celerity_y, 10.0)
+    return (
+        jnp.sqrt(jnp.maximum(GRAVITY * (hx + dzph_x), 0.0)),
+        jnp.sqrt(jnp.maximum(GRAVITY * (hy + dzph_y), 0.0)),
+    )
+
+
+def _positive_reciprocal(values):
+    """Return zero where the Fortran wave speed or wet edge depth is zero."""
+    positive = values > 0
+    denominator = jnp.where(positive, values, 1.0)
+    return jnp.where(positive, 1.0 / denominator, 0.0)
 
 
 def get_vel_vis_2d(celerity_x, celerity_y, h, u, v):
-    """Determine 2D velocity viscosity based on celerity gradients to dampen numerical waves."""
+    """Apply the barotropic LMARS get_vel_vis_by_pres(h0) velocity correction."""
     he, hw, hn, hs = Poly.vector(h)
-    vel_vis_x_core = 4.9 / celerity_x[:, 3:-2, :] * (he[:, 2:-3, :] - hw[:, 3:-2, :])
-    vel_vis_y_core = 4.9 / celerity_y[:, :, 3:-2] * (hn[:, :, 2:-3] - hs[:, :, 3:-2])
+    vel_vis_x_core = (0.5 * _positive_reciprocal(celerity_x[:, 3:-2, :])
+                      * (he[:, 2:-3, :] - hw[:, 3:-2, :]))
+    vel_vis_y_core = (0.5 * _positive_reciprocal(celerity_y[:, :, 3:-2])
+                      * (hn[:, :, 2:-3] - hs[:, :, 3:-2]))
     return (_add_edge_band(u, vel_vis_x_core, axis=1, start=3),
             _add_edge_band(v, vel_vis_y_core, axis=2, start=3))
+
+
+def barotropic_edge_velocities(u, v, h, depth, depth_x, depth_y, cx, cy, a_gct, a_sina):
+    """Match Fortran vector_trans_barotr: LMARS, D-grid upwind, then C-grid exchange."""
+    uct, vct = Remap.to_a_grid(u, v, a_gct, a_sina)
+    thickness = depth + h
+    hu, hv = Remap.to_c_grid(thickness * uct, thickness * vct)
+    uc = hu * _positive_reciprocal(depth_x)
+    vc = hv * _positive_reciprocal(depth_y)
+    uc, vc = get_vel_vis_2d(cx, cy, h, uc, vc)
+    ud, vd = Remap.to_d_grid_upwind(u, v, uc, vc)
+    uc, vc = Communication.boundary_communication(uc, vc)
+    return uct, vct, uc, ud, vd, vc
 
 
 def flux_calculation(h0, ub_cx, vb_cy, dzph_x, dzph_y):
@@ -63,13 +87,9 @@ def flux_calculation(h0, ub_cx, vb_cy, dzph_x, dzph_y):
     core_hx = jnp.where(ub_cx[:, 1:, :] > 0.0, he[:, :-1, :], hw[:, 1:, :])
     core_hy = jnp.where(vb_cy[:, :, 1:] > 0.0, hn[:, :, :-1], hs[:, :, 1:])
 
-    flux_hu = dzph_x * ub_cx
-    flux_hv = dzph_y * vb_cy
-
-    flux_hu = _add_edge_band(flux_hu, core_hx * ub_cx[:, 1:, :], axis=1, start=1)
-    flux_hv = _add_edge_band(flux_hv, core_hy * vb_cy[:, :, 1:], axis=2, start=1)
-
-    return flux_hu, flux_hv
+    upwind_hx = jnp.pad(core_hx, ((0, 0), (1, 0), (0, 0)))
+    upwind_hy = jnp.pad(core_hy, ((0, 0), (0, 0), (1, 0)))
+    return (dzph_x + upwind_hx) * ub_cx, (dzph_y + upwind_hy) * vb_cy
 
 
 def fb_scheme(h0, h0_tem, beta_d):
@@ -77,10 +97,12 @@ def fb_scheme(h0, h0_tem, beta_d):
     return (1.0 - beta_d) * h0 + beta_d * h0_tem
 
 
-def calculate_pgf(h0, rdx, rdy):
+def calculate_pgf(h0, rdx, rdy, wgp, pax, pxb, whx, pay, pyb, why):
     """Calculate the Pressure Gradient Force (PGF) derived from surface elevation."""
     gradx, grady = AGrid.grad(h0, rdx, rdy)
-    return -9.80 * gradx, -9.80 * grady
+    coefficient = (wgp - 1.0) * GRAVITY
+    return (coefficient * gradx + pax + pxb - h0 * whx,
+            coefficient * grady + pay + pyb - h0 * why)
 
 
 def calculate_pgf_vis_2d(celerity_x, celerity_y, rdx, rdy, u, v):
@@ -127,13 +149,14 @@ def _step_rk_logic(h0, h0p, ub, vb, ubp, vbp, consts, dt, beta_d, is_laststep, p
     """
     (dzph_x, dzph_y, rdx, rdy, a_f,
      coef, loc_i, loc_j, a_c2l, a_l2c, inner, outer,
-     a_gct, a_sina, rda, c_dy, d_dx,
+     a_gct, a_sina, rda, c_dy, d_dx, dzph,
      pax, pxb, whx, pay, pyb, why, wgp) = consts
 
     # Edge Gravity Wave & Viscosity Processing
     celerity_x, celerity_y = get_celerity(h0, dzph_x, dzph_y)
-    ub_ct, vb_ct, ub_cx, ub_cy, vb_cx, vb_cy = Remap.vector_trans_2d(ub, vb, a_gct, a_sina)
-    ub_cx, vb_cy = get_vel_vis_2d(celerity_x, celerity_y, h0, ub_cx, vb_cy)
+    ub_ct, vb_ct, ub_cx, ub_cy, vb_cx, vb_cy = barotropic_edge_velocities(
+        ub, vb, h0, dzph, dzph_x, dzph_y, celerity_x, celerity_y, a_gct, a_sina
+    )
     flux_hu, flux_hv = flux_calculation(h0, ub_cx, vb_cy, dzph_x, dzph_y)
 
     if is_laststep:
@@ -161,7 +184,7 @@ def _step_rk_logic(h0, h0p, ub, vb, ubp, vbp, consts, dt, beta_d, is_laststep, p
     # Data is formally consumed causing the asynchronous barrier to yield.
     # ------------------------------------------------------------------
     h0_tem = fb_scheme(new_h0, h0, beta_d)
-    pgf_u, pgf_v = calculate_pgf(h0_tem, rdx, rdy)
+    pgf_u, pgf_v = calculate_pgf(h0_tem, rdx, rdy, wgp, pax, pxb, whx, pay, pyb, why)
 
     # ------------------------------------------------------------------
     # MAXIMUM KERNEL FUSION (SPMD Local Execution)

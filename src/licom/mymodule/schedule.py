@@ -4,17 +4,8 @@ Description: Global scheduling system for LICOM model execution.
     Owns the SPMD JIT compilation, state/const field declarations,
     and executes the simulation loop via JAX fori_loop.
 
-    Architecture:
-    ┌─────────────── Python (host) ────────────────────────────────┐
-    │  for chunk in range(n_chunks):          # 仅诊断边界才回到 host │
-    │    ┌── single JIT dispatch ───────────────────────────────┐  │
-    │    │  fori_loop(0, diag_interval):     # 子 JAX 循环       │  │
-    │    │    ├─ barotropic(nbb sub-steps)   # 正压              │  │
-    │    │    ├─ baroclinic()                # 斜压 (TODO)       │  │
-    │    │    └─ tracer()                    # 示踪 (TODO)       │  │
-    │    └──────────────────────────────────────────────────────┘  │
-    │    global reductions + rank-0 output     # 诊断输出           │
-    └──────────────────────────────────────────────────────────────┘
+    The model stays on device. The host dispatches the same executable up to
+    each requested sample and enqueues transfers of the selected local shards.
 
 Author: Chtholly <mengleshan@mail.iap.ac.cn>
 Created: 2025-09-03
@@ -31,15 +22,15 @@ REVISION HISTORY:
 from __future__ import annotations
 
 # Standard library imports
+import math
 import os
 import time
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 # Third-party imports
 import jax
-import jax.numpy as jnp
 import numpy as np
 from jax.experimental import multihost_utils
 from jax.sharding import NamedSharding, PartitionSpec
@@ -47,7 +38,8 @@ from jax.sharding import NamedSharding, PartitionSpec
 # Local application imports
 from licom.duogrid import Dg
 from licom.kernel import GPU_Mesh, auto_pack, auto_unpack, make_spmd_jit
-from licom.mymodule.diag import interior_statistics, print_statistics
+from licom.mymodule.output import OutputPlan
+from licom.mymodule.pipeline import SnapshotPipeline
 from licom.readnamelist import Namelist, Timer
 
 if TYPE_CHECKING:
@@ -122,13 +114,14 @@ CONST_SOURCES = (
     (Dg, "rda"),
     (Dg, "c_dy"),
     (Dg, "d_dx"),
+    (Dg, "dzph"),  # Cell-centred still-water depth for transport reconstruction
 )
 
 # Slice boundaries for bc_body field isolation
 N_BAROTR_STATE = 23    # state[0:23]   → barotropic (16 core + 7 coupling)
-N_BAROTR_CONSTS = 17   # consts[0:17]  → barotropic (5 geometry + 7 cube + 5 operators)
+N_BAROTR_CONSTS = 18   # consts[0:18]  → barotropic grid and operator arrays
 # N_BCLINIC_STATE = ?   # state[23:23+?] → baroclinic (TODO)
-# N_BCLINIC_CONSTS = ?  # consts[17:17+?] → baroclinic (TODO)
+# N_BCLINIC_CONSTS = ?  # consts[18:18+?] → baroclinic (TODO)
 
 
 # =====================================================================
@@ -196,148 +189,194 @@ def _make_schedule_core(rk_type_barotr):
 
             return s
 
+        if chunk_size == 1:
+            return bc_body(0, state)
         return jax.lax.fori_loop(0, chunk_size, bc_body, state)
 
     return schedule_core
 
 
-# =====================================================================
-# Schedule Class
-# =====================================================================
+def _diagnostic_steps(total, dt, hours):
+    """Use the last integrated substep at each elapsed diagnostic hour."""
+    previous = 0
+    if hours and hours > 0:
+        for second in range(hours * 3600, total * dt, hours * 3600):
+            step = second // dt
+            if step > previous:
+                yield step
+                previous = step
+    yield total
+
+
+def _step_limit(name):
+    value = os.environ.get(name)
+    if value is None:
+        return None
+    try:
+        limit = int(value)
+    except ValueError:
+        raise ValueError(f"{name} must be a positive integer") from None
+    if limit < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return limit
+
+
+def _events(namelist, plan, chunk):
+    """Merge sample, diagnostic and dispatch limits without buffering a calendar."""
+    total = namelist._total_barotropic_steps
+    diagnostics = _diagnostic_steps(total, namelist.barotropic_dt, namelist.diag_freq)
+    outputs = iter(plan.events())
+    diag = next(diagnostics)
+    output_step, event = next(outputs, (total + 1, None))
+    start = 0
+    while start < total:
+        end = min(start + chunk, diag, output_step)
+        yield end, end == diag, event if end == output_step else None
+        if end == diag:
+            diag = next(diagnostics, total + 1)
+        if end == output_step:
+            output_step, event = next(outputs, (total + 1, None))
+        start = end
+
+
+def _loop_layout(namelist, plan, chunk):
+    """Choose one RK loop layout for all the dispatch lengths in this run.
+
+    On CUDA a runtime-controlled while loop can read its predicate back to
+    the host on every iteration. Use a constant trip count for the common
+    runs of RK steps. Only block counts and any short tail need a predicate.
+    """
+    lengths = Counter()
+    start = 0
+    for end, _, _ in _events(namelist, plan, namelist._total_barotropic_steps):
+        whole, tail = divmod(end - start, chunk)
+        if whole:
+            lengths[chunk] += whole
+        if tail:
+            lengths[tail] += 1
+        start = end
+    if len(lengths) == 1:
+        return next(iter(lengths)), 1, False
+
+    candidates = set(lengths) | {math.gcd(*lengths)}
+
+    def control_iterations(block):
+        return sum((n // block + n % block) * occurrences for n, occurrences in lengths.items())
+
+    block = min(candidates, key=lambda b: (control_iterations(b), b))
+    counts = {n // block for n in lengths}
+    common_count = counts.pop() if len(counts) == 1 else None
+    return block, common_count, any(n % block for n in lengths)
+
+
+def _make_integrator(core, dtb, block, common_count, has_tail):
+    def integrate(state, consts, steps):
+        def advance_block(_, carry):
+            return core(carry, consts, 1, block, dtb)
+
+        if common_count == 1:
+            state = advance_block(0, state)
+        elif block == 1:
+            return core(state, consts, 1, steps, dtb)
+        else:
+            count = steps // block if common_count is None else common_count
+            state = jax.lax.fori_loop(0, count, advance_block, state)
+        if has_tail:
+            state = core(state, consts, 1, steps % block, dtb)
+        return state
+    return integrate
 
 
 class Schedule:
-    """
-    Global simulation scheduler.
-
-    Lifecycle:
-        1. configure(namelist, momentum) — pack state, compile SPMD JIT (once)
-        2. run(momentum)                — execute simulation in chunks
-    """
-
     @classmethod
     def configure(cls, namelist: Namelist, momentum: Momentum, routines: list = None):
-        """
-        Pack state/consts from momentum, build the schedule core, and compile
-        the global SPMD JIT function. Called ONCE during initialization.
-        """
-        cls.current_time: Timer = Timer(
-            namelist._start_datetime, namelist.baroclinic_dt
-        )
-        cls.total_baroclinic_steps: int = namelist._total_baroclinic_steps
-        cls.routines: list = (
-            ["barotropic", "baroclinic", "tracer"] if routines is None else routines
-        )
-
-        # Diagnostics: diag_freq > 0 → print every diag_freq hours; 0/None → final only
-        cls.diag_interval: int = (
-            int(3600 / namelist.baroclinic_dt * namelist.diag_freq)
-            if namelist.diag_freq is not None and namelist.diag_freq > 0
-            else None
-        )
-        cls.async_threads: int = getattr(namelist, 'async_threads', 8)
-
-        # Static scalars (compiled into JIT graph as constants)
+        cls._namelist = namelist
+        cls._plan = OutputPlan(namelist, STATE_KEYS)
+        cls.current_time = Timer(namelist._start_datetime, namelist.barotropic_dt)
+        cls.total_baroclinic_steps = namelist._total_baroclinic_steps
+        cls.routines = ["barotropic", "baroclinic", "tracer"] if routines is None else routines
         cls._nbb = momentum.nbb
         cls._dtb = momentum.dtb
-
-        # Pack: momentum instance → (state_tuple, consts_tuple)
         cls._state, cls._consts = auto_pack(momentum, STATE_KEYS, CONST_SOURCES)
+        core = _make_schedule_core(momentum.rk_barotr)
+        dtb = momentum.dtb
 
-        # Build core and compile ONCE
-        core_fn = _make_schedule_core(momentum.rk_barotr)
-        with GPU_Mesh.mesh:
-            cls._jit_fn = make_spmd_jit(
-                core_fn, cls._state, cls._consts, static_argnums=(2, 3, 4)
+        # The active model advances only the barotropic RK system. Substeps
+        # can therefore be observed even inside a nominal baroclinic interval.
+        @lru_cache(maxsize=3)
+        def for_layout(block, common_count, has_tail):
+            integrate = _make_integrator(core, dtb, block, common_count, has_tail)
+            return make_spmd_jit(
+                integrate, cls._state, cls._consts, static_argnums=(), replicated_args=1
             )
 
-        # Replicate nine scalars; the full fields remain distributed.
-        def diagnostic(state_fields):
-            return jnp.stack([jnp.stack(row) for row in interior_statistics(state_fields)])
-
-        cls._diag_indices = tuple(STATE_KEYS.index(key) for key in ("h0", "ub", "vb"))
-        cls._diag_fn = jax.jit(
-            diagnostic, out_shardings=NamedSharding(GPU_Mesh.mesh, PartitionSpec())
-        )
+        cls._integrator_for = staticmethod(for_layout)
+        with GPU_Mesh.mesh:
+            # Existing standalone transport probes lower this static signature.
+            # JIT is lazy; normal model runs use only _integrate.
+            cls._jit_fn = make_spmd_jit(core, cls._state, cls._consts, static_argnums=(2, 3, 4))
 
     @classmethod
-    def _diagnose(cls, prefix, executor, pending):
-        # All processes issue collectives from the integration thread in model order.
-        stats = cls._diag_fn(tuple(cls._state[i] for i in cls._diag_indices))
-        if jax.process_index() == 0:
-            stamp = cls.current_time.prev_dt.strftime("%Y-%m-%d-%H")
-            future = executor.submit(np.asarray, stats.addressable_data(0))
-            pending.append((f"{prefix}: {stamp}", future))
-            while pending and (pending[0][1].done() or len(pending) >= cls.async_threads):
-                label, ready = pending.popleft()
-                print_statistics(label, ready.result())
-        return stats
+    def _submit(cls, pipeline, prefix=None, event=None):
+        keys = cls._plan.variables if event is not None else ()
+        label = None
+        if prefix is not None:
+            keys = (*keys, "h0", "ub", "vb")
+            stamp = cls.current_time.prev_dt
+            fmt = "%Y-%m-%d-%H:%M:%S" if stamp.minute or stamp.second else "%Y-%m-%d-%H"
+            label = f"{prefix}: {stamp.strftime(fmt)}"
+        fields = {key: cls._state[STATE_KEYS.index(key)] for key in dict.fromkeys(keys)}
+        pipeline.submit(fields, diag_label=label, event=event)
 
     @classmethod
     def run(cls, momentum: Momentum) -> None:
-        """Integrate and diagnose at the configured cadence.
+        """Dispatch the single selected executable and queue bounded host work."""
+        namelist = cls._namelist
+        timed = _step_limit("LICOM_TIMING_STEPS")
+        fixed = _step_limit("LICOM_CHUNK_STEPS")
+        # Both environment options are expressed in baroclinic steps.
+        chunk = min((fixed or cls.total_baroclinic_steps) * cls._nbb,
+                    (timed or cls.total_baroclinic_steps) * cls._nbb, np.iinfo(np.int32).max)
+        replicated = NamedSharding(GPU_Mesh.mesh, PartitionSpec())
 
-        LICOM_CHUNK_STEPS caps baroclinic steps per dispatch without enabling
-        profiling or changing diagnostic times. LICOM_TIMING_STEPS also caps
-        dispatch length and reports the slowest synchronized process time,
-        excluding diagnostics and synchronization barriers.
-        """
-        total = cls.total_baroclinic_steps
-        diag_chunk = cls.diag_interval if cls.diag_interval is not None else total
+        @lru_cache(maxsize=8)
+        def step_operand(n):
+            return jax.make_array_from_callback((), replicated, lambda _: np.int32(n))
 
-        def step_limit(name):
-            value = os.environ.get(name)
-            if value is None:
-                return None
-            try:
-                limit = int(value)
-            except ValueError:
-                raise ValueError(f"{name} must be a positive integer") from None
-            if limit < 1:
-                raise ValueError(f"{name} must be a positive integer")
-            return limit
-
-        timed_chunk = step_limit("LICOM_TIMING_STEPS")
-        fixed_chunk = step_limit("LICOM_CHUNK_STEPS")
-        chunk = min(diag_chunk, fixed_chunk or diag_chunk, timed_chunk or diag_chunk)
-        seen_sizes = set()
-        pending = deque()
         multi = jax.process_count() > 1
+        start = 0
+        with GPU_Mesh.mesh, SnapshotPipeline(namelist, cls._plan) as pipeline:
+            layout = _loop_layout(namelist, cls._plan, chunk)
+            cls._integrate = cls._integrator_for(*layout)
+            cls._submit(pipeline, "Initial time")
+            for end, diagnose, event in _events(namelist, cls._plan, chunk):
+                n = end - start
+                steps = step_operand(n)
+                if timed:
+                    pipeline.flush()
+                    jax.block_until_ready((cls._state, cls._consts, steps))
+                    if multi:
+                        multihost_utils.sync_global_devices("licom_timing_start")
+                    started = time.perf_counter()
 
-        with ThreadPoolExecutor(max_workers=cls.async_threads) as executor:
-            stats = cls._diagnose("Initial time", executor, pending)
-            for interval in range(0, total, diag_chunk):
-                if timed_chunk:
-                    jax.block_until_ready(stats)
-                end = min(interval + diag_chunk, total)
-                for start in range(interval, end, chunk):
-                    n = min(chunk, end - start)
-                    if timed_chunk:
-                        jax.block_until_ready((cls._state, cls._consts))
-                        if multi:
-                            multihost_utils.sync_global_devices("licom_timing_start")
-                        started = time.perf_counter()
-                    with GPU_Mesh.mesh:
-                        cls._state = cls._jit_fn(cls._state, cls._consts, n, cls._nbb, cls._dtb)
-                    if timed_chunk:
-                        jax.block_until_ready(cls._state)
-                        elapsed = time.perf_counter() - started
-                        if multi:
-                            elapsed = np.max(multihost_utils.process_allgather(np.float64(elapsed)))
-                        if jax.process_index() == 0:
-                            phase = "warm" if n in seen_sizes else "first"
-                            print(f"LICOM timing phase={phase} baroclinic_steps={n} "
-                                  f"barotropic_steps={n * cls._nbb} seconds={elapsed:.6f}",
-                                  flush=True)
-                        seen_sizes.add(n)
-                cls.current_time.advance(end - interval)
-                prefix = "Final time" if cls.diag_interval is None else "Time"
-                stats = cls._diagnose(prefix, executor, pending)
+                cls._state = cls._integrate(cls._state, cls._consts, steps)
 
-            jax.block_until_ready((cls._state, stats))
-            while pending:
-                label, ready = pending.popleft()
-                print_statistics(label, ready.result())
+                if timed:
+                    jax.block_until_ready(cls._state)
+                    elapsed = time.perf_counter() - started
+                    if multi:
+                        elapsed = np.max(multihost_utils.process_allgather(np.float64(elapsed)))
+                    if jax.process_index() == 0:
+                        phase = "first" if start == 0 else "warm"
+                        print(f"LICOM timing phase={phase} baroclinic_steps={n / cls._nbb:g} "
+                              f"barotropic_steps={n} seconds={elapsed:.6f}", flush=True)
 
-        # The momentum object exposes the completed state on all processes.
+                cls.current_time.advance(n)
+                if diagnose or event is not None:
+                    prefix = None
+                    if diagnose:
+                        prefix = "Time" if namelist.diag_freq and namelist.diag_freq > 0 else "Final time"
+                    cls._submit(pipeline, prefix, event)
+                start = end
+            jax.block_until_ready(cls._state)
         auto_unpack(momentum, STATE_KEYS, cls._state)

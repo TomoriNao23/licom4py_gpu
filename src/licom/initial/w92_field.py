@@ -17,6 +17,7 @@ import math
 
 import jax.numpy as jnp
 
+from licom.constants import EARTH_OMEGA, EARTH_RADIUS, GRAVITY
 from licom.duogrid import Dg
 
 
@@ -31,9 +32,12 @@ def initialize_test_velocity_field(momentum=None, test_case: str = "w92case2") -
 
         ubar = 1.0
         alpha = 0.0
-        radius = 6.371e6
-        omega = 7.292e-5
-        grav = 9.80
+        sin_rotation_lat = (
+            -jnp.cos(lon) * jnp.cos(lat) * math.sin(alpha)
+            + jnp.sin(lat) * math.cos(alpha)
+        )
+        # W92 prescribes its own Coriolis field, including for previously generated grids.
+        Dg.a_f = 2.0 * EARTH_OMEGA * sin_rotation_lat
         
         u_rll_lon = ubar * (
             math.cos(alpha) * jnp.cos(lat)
@@ -48,18 +52,9 @@ def initialize_test_velocity_field(momentum=None, test_case: str = "w92case2") -
             a_l2c_padded[..., 1, 0] * u_rll_lon + a_l2c_padded[..., 1, 1] * u_rll_lat
         )
         
-        h0_int = (
-            -(radius * omega * ubar + ubar**2 / 2.0)
-            * (
-                (
-                    -jnp.cos(lon) * jnp.cos(lat) * math.sin(alpha)
-                    + jnp.sin(lat) * math.cos(alpha)
-                )
-                ** 2
-                - 1.0 / 3.0
-            )
-            / grav
-        )
+        h0_int = -(EARTH_RADIUS * EARTH_OMEGA * ubar + ubar**2 / 2.0) * (
+            sin_rotation_lat**2 - 1.0 / 3.0
+        ) / GRAVITY
         
         momentum.ub = u_cubed
         momentum.vb = v_cubed

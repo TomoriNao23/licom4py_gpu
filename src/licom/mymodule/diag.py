@@ -14,7 +14,28 @@ REVISION HISTORY:
 
 """
 
+import numpy as np
+
 from licom.kernel import GPU_Mesh
+
+
+DIAGNOSTIC_FIELDS = ("h0", "ub", "vb")
+
+
+def local_statistics(blocks):
+    """Summarize physical cells on this CPU; input blocks have no halos."""
+    maxima = [block.max() for block in blocks]
+    minima = [block.min() for block in blocks]
+    return np.array([np.max(maxima), np.min(minima),
+                     sum(block.sum(dtype=np.float64) for block in blocks),
+                     sum(block.size for block in blocks)], dtype=np.float64)
+
+
+def combine_statistics(summaries):
+    """Combine the per-rank (maximum, minimum, sum, count) rows."""
+    maxima, minima, totals, counts = np.asarray(summaries).transpose(2, 0, 1)
+    return np.column_stack((maxima.max(axis=0), minima.min(axis=0),
+                            totals.sum(axis=0) / counts.sum(axis=0)))
 
 
 def interior_statistics(fields):
@@ -33,7 +54,7 @@ def interior_statistics(fields):
 
 def print_statistics(time_str, rows):
     lines = [time_str, "                  max                  min                 mean"]
-    for field, (maximum, minimum, mean) in zip(("h0", "ub", "vb"), rows):
+    for field, (maximum, minimum, mean) in zip(DIAGNOSTIC_FIELDS, rows):
         lines.append(f"Global {field}: {maximum:20.16f}  {minimum:20.16f}  {mean:20.16f}")
     lines.append("------------------------------------------------")
     print("\n".join(lines), flush=True)

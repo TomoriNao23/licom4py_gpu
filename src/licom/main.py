@@ -35,7 +35,13 @@ def jax_timer(name: str):
 
 def main():
     """LICOM main program entry."""
-    distributed = initialize(Namelist.create())
+    cfg = Namelist.create()
+    distributed = initialize(cfg)
+    if cfg.case == "ocean":
+        from licom.ocean_model import run_ocean
+        with jax_timer("Ocean.run"):
+            run_ocean(cfg)
+        return
 
     # Model modules can create JAX arrays during import.
     from licom.initial import Initial

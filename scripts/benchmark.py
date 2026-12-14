@@ -51,9 +51,10 @@ def read_log(path, devices, processes, start, end):
         phases[label] = float(times[0])
     diagnostics = {}
     for label, expected_time in (("Initial", start), ("Final", end)):
-        pattern = rf"^{label} time: (\d{{4}}-\d{{2}}-\d{{2}}-\d{{2}})\n(.*?)^-{{6,}}$"
+        pattern = rf"^{label} time: (\d{{4}}-\d{{2}}-\d{{2}}-\d{{2}}(?::\d{{2}}:\d{{2}})?)\n(.*?)^-{{6,}}$"
         blocks = re.findall(pattern, text, re.M | re.S)
-        if len(blocks) != 1 or blocks[0][0] != expected_time.strftime("%Y-%m-%d-%H"):
+        fmt = "%Y-%m-%d-%H:%M:%S" if expected_time.minute or expected_time.second else "%Y-%m-%d-%H"
+        if len(blocks) != 1 or blocks[0][0] != expected_time.strftime(fmt):
             raise ValueError(f"{path}: missing or incorrect {label} model timestamp")
         rows = re.findall(r"^Global (h0|ub|vb):([^\n]+)$", blocks[0][1], re.M)
         fields = {key: [float(value) for value in row.split()] for key, row in rows}
@@ -140,6 +141,7 @@ def load_model_input(path):
     if not cfg.has_section("async_io"):
         cfg.add_section("async_io")
     cfg["async_io"]["diag_freq"] = "0"
+    cfg.remove_section("output")  # Timed runs and warmups produce only endpoint diagnostics.
     mesh["node"] = "1"
 
     nx = cfg.getint("grid", "nx", fallback=96)
