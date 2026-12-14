@@ -1,13 +1,14 @@
 """Ocean restart checks. Set LICOM4_REMAP_SOURCE to operators/remap.F90
 to cross-check against the Fortran source tree with gfortran.
 
-Updated: 2026-12-14. Check cancellation across a five-level unroll boundary.
+Updated: 2026-12-14. Check ordered vertical sums and reuse of barotropic wave speeds.
 """
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import jax
 import jax.numpy as jnp
@@ -49,6 +50,20 @@ def restart(*args):
 
 
 class OceanRemapTests(unittest.TestCase):
+    def test_precomputed_barotropic_celerity(self):
+        ub, vb, h, _, _, gct, sina, _, topo = example(1)
+        args = ub, vb, h, gct, sina, topo
+        expected = remap.vector_trans_barotr(*args, sync=reverse_edges)
+        speed = remap.get_celerity(h, topo)
+        with patch.object(remap, 'get_celerity', side_effect=AssertionError('recomputed wave speed')):
+            actual = remap.vector_trans_barotr(*args, sync=reverse_edges, celerity=speed)
+        self.assertEqual(len(actual), 6)
+        for index, (field, reference) in enumerate(zip(actual, expected)):
+            with self.subTest(index=index):
+                self.assertEqual(field.shape, reference.shape)
+                self.assertEqual(field.dtype, reference.dtype)
+                self.assertEqual(np.asarray(field).tobytes(), np.asarray(reference).tobytes())
+
     def test_ordered_column_sum(self):
         shape = (3, 30, 198, 198)
         self.assertEqual(remap.vertical_sum_unroll(shape), 5)

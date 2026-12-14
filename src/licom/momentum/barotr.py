@@ -5,7 +5,7 @@ Description: Pure barotropic RK core functions for LICOM.
 
 Author: Chtholly <mengleshan@mail.iap.ac.cn>
 Created: 2025-09-22
-Updated: 2026-04-13
+Updated: 2026-12-15
 
 REVISION HISTORY:
     22/09/2025 - Initial implementation of barotropic solver
@@ -21,67 +21,26 @@ import jax
 
 from .barotr_pure import _step_rk_logic
 
-# =====================================================================
-# Pure RK Barotropic Cores
-# =====================================================================
-#
-# State layout (from schedule.STATE_KEYS):
-#   [0:16]  core:     h0, h0p, ub, vb, ubp, vbp, celerity_x/y, ub_ct/vb_ct, ub_cx/ub_cy, vb_cx/vb_cy, advx, advy
-#   [16:23] coupling: pax, pxb, whx, pay, pyb, why, wgp
-#
-# Consts layout (from schedule.CONST_SOURCES):
-#   [0:5]   geometry: dzph_x, dzph_y, rdx, rdy, a_f
-#   [5:12]  cube:     k2e_coef, loc_i_local, loc_j_local, a_c2l, a_l2c, inner, outer
-#
-#   [12:18] operators:  a_gct, a_sina, rda, c_dy, d_dx, dzph
-# _step_rk_logic receives the packed grid constants followed by the coupling fields.
-# =====================================================================
+
+def _barotr_rk(state, grid, nbb, dtb, px, py, *, order):
+    """Advance W92. The static stage loop is unrolled while tracing."""
+    beta_d = 0.0 if order == 2 else 1.0
+
+    def advance(_, current):
+        # The previous time level is fixed across all stages of one substep.
+        for divisor in range(order, 0, -1):
+            last = divisor == 1
+            current = _step_rk_logic(
+                current, grid, dt=dtb if last else dtb / divisor,
+                beta_d=beta_d, is_laststep=last, px=px, py=py)
+        return dict(current, h0p=current["h0"], ubp=current["ub"], vbp=current["vb"])
+
+    return jax.lax.fori_loop(0, nbb, advance, state)
 
 
-def _barotr_rk2_core(state, consts, nbb, dtb, px, py):
-    # Extract coupling fields (constant within nbb barotropic sub-steps)
-    coupling = state[16:23]  # pax, pxb, whx, pay, pyb, why, wgp
-    # Compose full consts: Dg fields + cube arrays + coupling fields
-    full_consts = consts + coupling
-
-    def body_fun(i, val):
-        h0, h0p, ub, vb, ubp, vbp, *_ = val
-        # RK2 Step 1
-        h0_1, ub_1, vb_1, *_ = _step_rk_logic(
-            h0, h0p, ub, vb, ubp, vbp, full_consts, dtb / 2.0, 0.0, False, px, py
-        )
-        # RK2 Step 2
-        res2 = _step_rk_logic(
-            h0_1, h0p, ub_1, vb_1, ubp, vbp, full_consts, dtb, 0.0, True, px, py
-        )
-        h0_2, ub_2, vb_2 = res2[0], res2[1], res2[2]
-        # Core fields updated; coupling fields [16:23] unchanged (pass-through)
-        return (h0_2, h0_2, ub_2, vb_2, ub_2, vb_2, *res2[3:]) + coupling
-
-    return jax.lax.fori_loop(0, nbb, body_fun, state)
+def _barotr_rk2_core(state, grid, nbb, dtb, px, py):
+    return _barotr_rk(state, grid, nbb, dtb, px, py, order=2)
 
 
-def _barotr_rk3_core(state, consts, nbb, dtb, px, py):
-    # Extract coupling fields (constant within nbb barotropic sub-steps)
-    coupling = state[16:23]  # pax, pxb, whx, pay, pyb, why, wgp
-    # Compose full consts: Dg fields + cube arrays + coupling fields
-    full_consts = consts + coupling
-
-    def body_fun(i, val):
-        h0, h0p, ub, vb, ubp, vbp, *_ = val
-        # RK3 Step 1
-        res1 = _step_rk_logic(
-            h0, h0p, ub, vb, ubp, vbp, full_consts, dtb / 3.0, 1.0, False, px, py
-        )
-        # RK3 Step 2
-        res2 = _step_rk_logic(
-            res1[0], h0p, res1[1], res1[2], ubp, vbp, full_consts, dtb / 2.0, 1.0, False, px, py
-        )
-        # RK3 Step 3
-        res3 = _step_rk_logic(
-            res2[0], h0p, res2[1], res2[2], ubp, vbp, full_consts, dtb, 1.0, True, px, py
-        )
-        # Core fields updated; coupling fields [16:23] unchanged (pass-through)
-        return (res3[0], res3[0], res3[1], res3[2], res3[1], res3[2], *res3[3:]) + coupling
-
-    return jax.lax.fori_loop(0, nbb, body_fun, state)
+def _barotr_rk3_core(state, grid, nbb, dtb, px, py):
+    return _barotr_rk(state, grid, nbb, dtb, px, py, order=3)

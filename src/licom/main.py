@@ -5,7 +5,7 @@ Description: Main entry point for the LICOM Ocean Model. Initializes the model
 
 Author: Chtholly <mengleshan@mail.iap.ac.cn>
 Created: 2025-09-03
-Updated: 2026-12-14
+Updated: 2026-12-15
 
 REVISION HISTORY:
     03/09/2026 - Initial implementation of main program
@@ -49,11 +49,10 @@ def main():
     # Model modules can create JAX arrays during import.
     from licom.initial import Initial
     from licom.kernel import GPU_Mesh, native_halo
-    from licom.mymodule import Schedule
 
     with jax_timer("Initial"):
-        licom = Initial()
-        jax.block_until_ready((Schedule._state, Schedule._consts))
+        licom = Initial(cfg)
+        jax.block_until_ready((licom.momentum.state, licom.momentum.grid))
 
     if jax.process_index() == 0:
         devices = GPU_Mesh.devices.ravel()
@@ -63,8 +62,8 @@ def main():
         )
 
     with jax_timer("Schedule.run"):
-        Schedule.run(licom.momentum)
-        jax.block_until_ready(Schedule._state)
+        licom.schedule.run()
+        jax.block_until_ready(licom.momentum.state)
 
     native_halo.close()
     if distributed:

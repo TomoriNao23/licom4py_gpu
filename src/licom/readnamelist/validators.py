@@ -5,7 +5,7 @@ Description: Validation mixin for LICOM namelist configuration, providing
 
 Author: Chtholly <mengleshan@mail.iap.ac.cn>
 Created: 2025-09-03
-Updated: 2026-12-14. Restrict ocean RCCL to one process driving whole faces.
+Updated: 2026-12-14. Validate the RK order and whole-face ocean RCCL layout.
 """
 
 # Standard library imports
@@ -125,6 +125,7 @@ def validate_namelist_class(cls):
         self._require(
             self.barotropic_dt > 0, "barotropic_dt must be greater than zero."
         )
+        self._require(self.rk_barotr in (2, 3), "rk_barotr must be 2 or 3")
         self._require(
             self.baroclinic_dt % self.barotropic_dt == 0,
             "baroclinic_dt must be an integer multiple of barotropic_dt.",

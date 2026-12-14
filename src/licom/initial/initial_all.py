@@ -5,7 +5,7 @@ Description: Main initialization class for LICOM model.
 
 Author: Chtholly <mengleshan@mail.iap.ac.cn>
 Created: 2025-09-03
-Updated: 2026-03-19
+Updated: 2026-12-15
 
 REVISION HISTORY:
     03/09/2025 - Initial implementation of Initial class
@@ -14,12 +14,9 @@ REVISION HISTORY:
     19/03/2026 - Refactor imports to package-level paths
 """
 
-# Third-party imports
-import jax.numpy as jnp
-
 # Local application imports
 from licom.duogrid import Dg
-from licom.kernel import Global2Local, GPU_Mesh
+from licom.kernel import GPU_Mesh
 from licom.momentum import Momentum
 from licom.mymodule import Schedule
 from licom.readnamelist import Namelist
@@ -29,10 +26,9 @@ class Initial:
 
     namelist: Namelist
 
-    def __init__(self):
-
-        # Namelist
-        self.namelist = Namelist.create()
+    def __init__(self, namelist=None):
+        # Reuse the configuration that selected this case and initialized JAX.
+        self.namelist = Namelist.create() if namelist is None else namelist
 
         # GPU Mesh (sets up JAX device mesh, sharding, Global2Local, Communication)
         GPU_Mesh.configure(self.namelist)
@@ -44,4 +40,4 @@ class Initial:
         self.momentum = Momentum(self.namelist)
 
         # Schedule
-        Schedule.configure(self.namelist, self.momentum, ["barotropic"])
+        self.schedule = Schedule(self.namelist, self.momentum)

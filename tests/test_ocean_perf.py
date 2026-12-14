@@ -1,6 +1,6 @@
 """Batching, daily forcing, history resets and error attribution on one CPU.
 
-Updated: 2026-12-14. Check that failed midnight steps leave a coherent restart.
+Updated: 2026-12-15. Check persistent transports and failed steps across midnight.
 """
 from copy import copy
 from datetime import datetime, timedelta
@@ -13,6 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
+from licom.ocean_step import midnight
 from licom.kernel import Communication
 from licom.ocean_model import OceanModel
 from licom.ocean_perf import OceanStepper
@@ -24,8 +25,8 @@ def small_model():
     m.time = datetime(2115, 1, 31, 23, 40)
     m.step = 71
     a = jnp.ones((6, 2, 2))
-    m.state = {k:a for k in 't s tb sb u v up vp ub vb ubp vbp h0 h0p h0f h0bf utf vtf'.split()}
-    m.state.update(isb=jnp.int32(1420), isc=jnp.int32(71), ist=jnp.int32(71))
+    m.state = midnight(dict(t=a, s=a, u=a, v=a, ub=a, vb=a, h0=a))
+    m.state.update(utf=3*a, vtf=-2*a, isb=jnp.int32(1420), isc=jnp.int32(71), ist=jnp.int32(71))
     m.topo = {'vit':a}
     m.grid = {'area':np.ones(a.shape, np.float32)}
     m.vertical = {'dz':np.array([2.], np.float32)}
@@ -61,6 +62,10 @@ class OceanPerfTests(unittest.TestCase):
                         ref.advance()
                     state = stepper.advance(count)
                     self.assertEqual((model.step, model.time), (ref.step, ref.time))
+                    self.assertEqual(len(state), 21)
+                    self.assertEqual(set(state), set(ref.state))
+                    np.testing.assert_array_equal(state['utf'], 3.)
+                    np.testing.assert_array_equal(state['vtf'], -2.)
                     for counter in ('isb', 'isc', 'ist'):
                         self.assertIsInstance(state[counter], jax.Array)
                     for key in state:

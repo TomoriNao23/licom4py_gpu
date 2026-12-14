@@ -143,7 +143,7 @@ def _check_stages(args):
     if args.through == 'readyc':
         return errors
 
-    from licom.momentum.ocean_rk import barotropic, baroclinic
+    from licom.momentum.bclinic import baroclinic, barotropic
     state.update(rt)
     state.update(rc)
     bt = mapped(partial(barotropic, dtb=60., nbb=20, **physics), mesh)(state, topo, grid)

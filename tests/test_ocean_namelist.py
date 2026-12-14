@@ -28,6 +28,12 @@ CONFIG_ERRORS = (NamelistError, ValueError)
 
 
 class OceanNamelistTests(unittest.TestCase):
+    def test_w92_rk_order(self):
+        for order in (2, 3):
+            self.assertEqual(Namelist.create(W92, rk_barotr=order).rk_barotr, order)
+        with self.assertRaises(CONFIG_ERRORS):
+            Namelist.create(W92, rk_barotr=4)
+
     def edited(self, source=C192, **sections):
         """Keep paths relative to a temporary namelist, away from the project."""
         directory = tempfile.TemporaryDirectory()

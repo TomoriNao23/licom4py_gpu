@@ -4,6 +4,7 @@ Description: Pure mathematical and physical operator implementations for the bar
 
 Author: Chtholly <mengleshan@mail.iap.ac.cn>
 Created: 2026-04-07
+Updated: 2026-12-15
 
 REVISION HISTORY:
     07/04/2026 - Optimized zeros_like to jnp.pad, and jnp.where to jnp.maximum for memory efficiency
@@ -142,73 +143,38 @@ def calculate_advection(vb_cx, ub_cy, ub_cx, vb_cy, vb_ct, ub_ct, rdx, rdy, rda,
     return advx, advy
 
 
-def _step_rk_logic(h0, h0p, ub, vb, ubp, vbp, consts, dt, beta_d, is_laststep, px, py):
-    """
-    Core fractional stage execution of the Runge-Kutta operator for SPMD barotropic progression.
-    Validates physical dynamics (continuity, PGF, advection) per localized tile iteration.
-    """
-    (dzph_x, dzph_y, rdx, rdy, a_f,
-     coef, loc_i, loc_j, a_c2l, a_l2c, inner, outer,
-     a_gct, a_sina, rda, c_dy, d_dx, dzph,
-     pax, pxb, whx, pay, pyb, why, wgp) = consts
-
-    # Edge Gravity Wave & Viscosity Processing
-    celerity_x, celerity_y = get_celerity(h0, dzph_x, dzph_y)
+def _step_rk_logic(state, grid, *, dt, beta_d, is_laststep, px, py):
+    """Compute one local W92 stage, leaving history and coupling fields intact."""
+    h0, ub, vb = state["h0"], state["ub"], state["vb"]
+    dzph_x, dzph_y = grid["dzph_x"], grid["dzph_y"]
+    rdx, rdy = grid["rdx"], grid["rdy"]
+    rda, c_dy, d_dx = grid["rda"], grid["c_dy"], grid["d_dx"]
+    cx, cy = get_celerity(h0, dzph_x, dzph_y)
     ub_ct, vb_ct, ub_cx, ub_cy, vb_cx, vb_cy = barotropic_edge_velocities(
-        ub, vb, h0, dzph, dzph_x, dzph_y, celerity_x, celerity_y, a_gct, a_sina
-    )
+        ub, vb, h0, grid["dzph"], dzph_x, dzph_y, cx, cy, grid["a_gct"], grid["a_sina"])
     flux_hu, flux_hv = flux_calculation(h0, ub_cx, vb_cy, dzph_x, dzph_y)
-
     if is_laststep:
         flux_hu, flux_hv = Communication.boundary_communication(flux_hu, flux_hv)
 
     div_out = AGrid.div(flux_hu, flux_hv, rda, c_dy, d_dx)
-    new_h0 = h0p - div_out * dt
-    
-    # ------------------------------------------------------------------
-    # ASYNC COMMUNICATION OVERLAP (Latency Hiding)
-    # The XLA compiler will dispatch the network gather for new_h0 here.
-    # ------------------------------------------------------------------
-    new_h0 = ext_scalar(new_h0, coef, loc_i, loc_j, px, py)
+    remap = (grid["k2e_coef"], grid["loc_i_local"], grid["loc_j_local"])
+    new_h0 = ext_scalar(state["h0p"] - div_out * dt, *remap, px, py)
 
-    # ------------------------------------------------------------------
-    # INDEPENDENT COMPUTATION (Heavy Physics)
-    # Placed here so XLA can schedule them to execute asynchronously 
-    # alongside the network transfer of new_h0.
-    # ------------------------------------------------------------------
-    advx, advy = calculate_advection(vb_cx, ub_cy, ub_cx, vb_cy, vb_ct, ub_ct, rdx, rdy, rda, d_dx, c_dy)
-    vis_x, vis_y = calculate_pgf_vis_2d(celerity_x, celerity_y, rdx, rdy, ub_ct, vb_ct)
+    # These tendencies do not depend on the incoming height halo.
+    advx, advy = calculate_advection(
+        vb_cx, ub_cy, ub_cx, vb_cy, vb_ct, ub_ct, rdx, rdy, rda, d_dx, c_dy)
+    vis_x, vis_y = calculate_pgf_vis_2d(cx, cy, rdx, rdy, ub_ct, vb_ct)
 
-    # ------------------------------------------------------------------
-    # COMMUNICATION SYNCHRONIZATION POINT 
-    # Data is formally consumed causing the asynchronous barrier to yield.
-    # ------------------------------------------------------------------
     h0_tem = fb_scheme(new_h0, h0, beta_d)
-    pgf_u, pgf_v = calculate_pgf(h0_tem, rdx, rdy, wgp, pax, pxb, whx, pay, pyb, why)
+    pgf_u, pgf_v = calculate_pgf(
+        h0_tem, rdx, rdy, state["wgp"], state["pax"], state["pxb"], state["whx"],
+        state["pay"], state["pyb"], state["why"])
+    new_ub = state["ubp"] + (pgf_u + advx + grid["a_f"] * vb_ct + vis_x) * dt
+    new_vb = state["vbp"] + (pgf_v + advy - grid["a_f"] * ub_ct + vis_y) * dt
+    new_ub, new_vb = ext_vector(
+        new_ub, new_vb, *remap, grid["a_c2l"], grid["a_l2c"], grid["inner"], grid["outer"], px, py)
 
-    # ------------------------------------------------------------------
-    # MAXIMUM KERNEL FUSION (SPMD Local Execution)
-    # Writing the final update as a single combined algebraic equation 
-    # guarantees that XLA will compile this into precisely ONE CUDA kernel.
-    # This prevents expensive VRAM register spilling and maximizes bandwidth.
-    # ------------------------------------------------------------------
-    new_ub = ubp + (pgf_u + advx + a_f * vb_ct + vis_x) * dt
-    new_vb = vbp + (pgf_v + advy - a_f * ub_ct + vis_y) * dt
-
-    new_ub, new_vb = ext_vector(new_ub, new_vb, coef, loc_i, loc_j, a_c2l, a_l2c, inner, outer, px, py)
-
-    return (
-        new_h0,
-        new_ub,
-        new_vb,
-        celerity_x,
-        celerity_y,
-        ub_ct,
-        vb_ct,
-        ub_cx,
-        ub_cy,
-        vb_cx,
-        vb_cy,
-        advx,
-        advy,
-    )
+    return dict(
+        state, h0=new_h0, ub=new_ub, vb=new_vb, celerity_x=cx, celerity_y=cy,
+        ub_ct=ub_ct, vb_ct=vb_ct, ub_cx=ub_cx, ub_cy=ub_cy,
+        vb_cx=vb_cx, vb_cy=vb_cy, advx=advx, advy=advy)

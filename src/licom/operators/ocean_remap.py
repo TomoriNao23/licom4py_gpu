@@ -4,7 +4,7 @@ Arrays have shape (tile, [level,] i, j), including three halo cells. The
 topography mapping is the result of initial.topography.build_topography.
 The last two axes correspond to Fortran i and j, respectively.
 
-Updated: 2026-12-14. Share the tested C192 vertical reduction layout.
+Updated: 2026-12-14. Share the velocity projection and reuse RK stage wave speeds.
 """
 
 import jax
@@ -155,7 +155,8 @@ def get_vel_vis_by_pres(pres, celerity, vit, ng=3):
     return correction(-2, celerity[0]), correction(-1, celerity[1])
 
 
-def vector_trans_barotr(ub, vb, h0, a_gct, a_sina, topo, *, sync=None, ng=3, lmars=True):
+def vector_trans_barotr(ub, vb, h0, a_gct, a_sina, topo, *, sync=None, ng=3, lmars=True,
+                        celerity=None):
     """Barotropic velocity transform. Upwind before synchronizing shared edges."""
     sync = Communication.boundary_communication if sync is None else sync
     uct, vct = Remap.to_a_grid(ub, vb, a_gct, a_sina)
@@ -163,7 +164,9 @@ def vector_trans_barotr(ub, vb, h0, a_gct, a_sina, topo, *, sync=None, ng=3, lma
     wet = topo["vit"][:, 0]
     if lmars:
         # remap.F90 passes h0 to get_vel_vis_by_pres (no additional gravity).
-        dx, dy = get_vel_vis_by_pres(h0, get_celerity(h0, topo), wet)
+        if celerity is None:
+            celerity = get_celerity(h0, topo)
+        dx, dy = get_vel_vis_by_pres(h0, celerity, wet)
         uc, vc = uc + dx, vc + dy
     ud, vd = to_dgrid(ub, vb, wet, ng, uc=uc, vc=vc)
     uc, vc = sync(uc, vc)
@@ -224,11 +227,18 @@ def updatebybarotr(uu_cx, vv_cy, ub_cx, vb_cy, dzp, topo):
             update(vv_cy, vb_cy, topo["ohbt_y"], -1))
 
 
+def projected_transports(u, v, a_gct, a_sina, ub_cx, vb_cy, dzp, topo, *, sync=None):
+    """Match the 3-D transports to the supplied barotropic edge velocities."""
+    ut, vt, uc, ud, vd, vc = vector_trans(u, v, a_gct, a_sina, topo, sync=sync)
+    uc, vc = updatebybarotr(uc, vc, ub_cx, vb_cy, dzp, topo)
+    return ut, vt, uc, ud, vd, vc
+
+
 def initial_transports(ub, vb, h0, u, v, a_gct, a_sina, dzp, topo, *, sync=None):
     """ocn_diag.input_restart after halo exchange, also used in readyc."""
     baro = vector_trans_barotr(ub, vb, h0, a_gct, a_sina, topo, sync=sync)
-    uct, vct, uu_cx, uu_cy, vv_cx, vv_cy = vector_trans(u, v, a_gct, a_sina, topo, sync=sync)
-    uu_cx, vv_cy = updatebybarotr(uu_cx, vv_cy, baro[2], baro[5], dzp, topo)
+    uct, vct, uu_cx, uu_cy, vv_cx, vv_cy = projected_transports(
+        u, v, a_gct, a_sina, baro[2], baro[5], dzp, topo, sync=sync)
     return dict(
         ub_ct=baro[0], vb_ct=baro[1], ub_cx=baro[2], ub_cy=baro[3],
         vb_cx=baro[4], vb_cy=baro[5], uct=uct, vct=vct,

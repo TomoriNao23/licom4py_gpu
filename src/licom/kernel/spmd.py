@@ -8,7 +8,7 @@ Description: SPMD compilation wrapper for LICOM.
 
 Author: Chtholly <mengleshan@mail.iap.ac.cn>
 Created: 2026-04-07
-Updated: 2026-05-14
+Updated: 2026-12-15
 
 REVISION HISTORY:
     07/04/2026 - Initial implementation with monkey-patching
@@ -42,8 +42,8 @@ def make_spmd_jit(core_fn, state, consts, static_argnums=(2, 3), *, replicated_a
 
     Args:
         core_fn: Pure function, signature (state, consts, *replicated_args, *static_args)
-        state: Tuple of mutable state arrays (with Sharding layouts)
-        consts: Tuple of read-only parameter arrays
+        state: Named pytree of state arrays with their sharding layouts
+        consts: Named pytree of read-only grid arrays
         replicated_args: Number of dynamic, replicated operands following consts
         static_argnums: Which wrapper args are static constants (default: args 2, 3)
     """
@@ -77,30 +77,3 @@ def make_spmd_jit(core_fn, state, consts, static_argnums=(2, 3), *, replicated_a
         in_shardings=(state_sh, consts_sh, *scalar_shardings),
         out_shardings=state_sh,
     )
-
-
-# =====================================================================
-# Generic Packing and Unpacking Logic
-# =====================================================================
-
-
-def auto_pack(instance, state_keys, const_sources):
-    """
-    Generic packing function: dynamically bundles required fields from a class 
-    instance into state and consts tuples for SPMD JIT consumption.
-    """
-    state = tuple(getattr(instance, k) for k in state_keys)
-    consts = tuple(
-        getattr(src, k) if src is not None else getattr(instance, k)
-        for src, k in const_sources
-    )
-    return state, consts
-
-
-def auto_unpack(instance, state_keys, state):
-    """
-    Generic unpacking function: systematically writes back the JIT-returned
-    state tuple into the caller instance variables.
-    """
-    for k, v in zip(state_keys, state):
-        setattr(instance, k, v)

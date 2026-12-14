@@ -4,7 +4,7 @@ Description: Initialization module for the mesh package.
 
 Author: Chtholly <mengleshan@mail.iap.ac.cn>
 Created: 2026-03-14
-Updated: 2026-03-19
+Updated: 2026-12-15
 
 REVISION HISTORY:
     14/03/2026 - Formatting and header updates
@@ -16,4 +16,4 @@ from .communication import Communication
 from .cube import Cube
 from .g2l import Global2Local
 from .gpu_mesh import GPU_Mesh
-from .spmd import auto_pack, auto_unpack, make_spmd_jit
+from .spmd import make_spmd_jit

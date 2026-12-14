@@ -1,12 +1,13 @@
 """Initialization kernels for offline LICOM4. Call inside the configured shard_map.
 
-2026-12-14: Keep partial restarts out of the cold-start salinity conversion.
+2026-12-15: Reject partial restarts and share the midnight history rules.
 """
 import jax.numpy as jnp
 
 from licom.initial.ocean_files import restart_shapes
 from licom.initial.topography import build_topography
 from licom.kernel import Communication
+from licom.ocean_step import midnight
 from licom.kernel.cube import ext_scalar, ext_vector
 from licom.operators.ocean_remap import initial_transports
 
@@ -43,7 +44,7 @@ def _salinity_anomaly(salinity, wet):
     return (salinity - 35.) * 0.001 * wet
 
 
-def initial_state(fields, topo, scalar, vector):
+def initial_state(fields, topo, scalar, vector, *, diagnostics=True):
     """Cold-start SS is in psu. Restart SS is already (S - 35) / 1000."""
     # Validate keys and static shapes before any exchange, including under jit.
     if fields['TT'].ndim != 4 or fields['SS'].shape != fields['TT'].shape:
@@ -62,17 +63,21 @@ def initial_state(fields, topo, scalar, vector):
         u = v = jnp.zeros_like(t)
         ub = vb = h0 = jnp.zeros_like(t[:, 0])
         t, s = scalar(t), scalar(_salinity_anomaly(s, topo['vit']))
-    return dict(t=t, s=s, tb=t, sb=s, u=u, v=v, up=u, vp=v, h0=h0, h0p=h0, h0f=h0,
-                h0bf=h0, ub=ub, vb=vb, ubp=ub, vbp=vb,
-                ws=jnp.zeros((t.shape[0], t.shape[1] + 1, *t.shape[2:]), dtype=t.dtype),
-                isb=jnp.int32(0), isc=jnp.int32(0), ist=jnp.int32(0))
+    state = midnight(dict(t=t, s=s, u=u, v=v, h0=h0, ub=ub, vb=vb), jnp.int32(0))
+    if diagnostics:
+        state['ws'] = jnp.zeros((t.shape[0], t.shape[1] + 1, *t.shape[2:]), dtype=t.dtype)
+    return state
 
 
-def initialize(fields, topo, vertical, grid):
-    state = initial_state(fields, topo, *exchanges(grid))
+def initialize(fields, topo, vertical, grid, *, diagnostics=True):
+    """Expose all restart intermediates for verification, or just the integration state."""
+    state = initial_state(fields, topo, *exchanges(grid), diagnostics=diagnostics)
     transport = initial_transports(state['ub'], state['vb'], state['h0'], state['u'], state['v'],
                                    grid['a_gct'], grid['a_sina'], vertical['dzp'], topo)
-    return {**state, **transport}
+    if diagnostics:
+        return {**state, **transport}
+    # READYC reconstructs ws. Only the two edge transports persist into READYT.
+    return dict(state, utf=transport['utf'], vtf=transport['vtf'])
 
 
 def rotate_monthly(monthly, topo, a_l2c, scalar, vector):

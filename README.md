@@ -37,31 +37,22 @@ flowchart TB
 
 
 
-#### 2.移植步骤(以正压为例)
+#### 2. 积分入口与状态管理
 
-##### step 1.参考src/licom/datatype/momentum_data.py,为MomentumData类定义GPU数组
+[main.py](src/licom/main.py) 读取一次 namelist，再按 `case` 选择积分路径。两条路径使用同一套 [namelist 读取与校验](src/licom/readnamelist/) 和 [立方球通信](src/licom/kernel/communication.py)。
 
-##### step 2.参考src/licom/momentum/barotr_pure.py,将正压计算改写成jax纯函数
+| Case | State definition | Driver | Momentum |
+| --- | --- | --- | --- |
+| `w92case2` | [initialize_w92](src/licom/initial/w92_field.py) | [Schedule](src/licom/mymodule/schedule.py) | [barotr.py](src/licom/momentum/barotr.py) · RK2 / RK3 |
+| `ocean` | [initialize](src/licom/initial/ocean.py) | [advance_interval](src/licom/ocean_step.py) | [bclinic.py](src/licom/momentum/bclinic.py) · RK2 |
 
-##### step 3.参考src/licom/momentum/barotr.py, 参考函数_barotr_rk2_core,使用上一部分定义的纯函数,将正压积分过程抽象为 _function(state, consts, *python_variable)
-  (1) state 为正压积分中需要更新的定义在GPU上的jax数组(tensor)字段,例如u, h0  
-  (2) consts 为正压积分中无需更新,只被引用的GPU上的jax数组(tensor)字段,例如rdx,rdy  
-  (3) *python_variable 为正压积分中使用的python端参数变量列表,例如dtb,nbb
+两条路径都用 `model.state` 和 `model.grid` 按名称访问状态与网格。W92 的 [barotropic_state](src/licom/datatype/momentum_data.py) 分配二维场，输出变量从当前状态中选择。RK2 与 RK3 共用 [单阶段物理计算](src/licom/momentum/barotr_pure.py)。从 Python 运行 W92 时，先创建 `run = Initial(cfg)`，调用 `run.schedule.run()` 后从 `run.momentum.state["h0"]` 读取海面高度。
 
-##### step 4.src/licom/mymodule/schedule.py 执行侧完善
-  (1) 为STATE_KEYS,CONST_SOURCES 补充完整字段  
-  (2) schedule_core函数添加JIT块内部调用的所有过程的纯函数  
-  (3) configure函数中使用src/licom/kernel/spmd.py的autopack函数将momentum的指针打包  
-  (4) configure函数中使用src/licom/kernel/spmd.py的make_spmd_jit函数编译  
+完整海洋的正压子循环和斜压更新分别调用 `barotropic`、`baroclinic`。初始化时选定跨步保留的字段，每步返回同一结构。真实地形、外强迫、GM90 和温盐积分的运行与检验见 [完整海洋说明](OCEAN_C192.md)。
 
+#### 3. 立方球网格通信
 
-
-
-#### 3.TODO
-
-##### (1) 目前完成了正压的移植和W92case2测试,后续需要移植redayc, readyt, bclinc, tracter, (isopyc, vmix)
-
-##### (2) 立方球网格通信
+[设备分片和通信](md/SPMD_JIT_Architecture.md) 说明两条路径的 `shard_map` 边界。以下面内切分选项用于 W92。完整海洋按整面切分。
 
 `src/licom/kernel/face_routes.py` 在配置阶段生成跨面的设备配对和边带索引，`communication.py` 执行交换，`cube.py` 完成旋转、插值及物理面角点处理。C 网格棱线平均只传一行有效值。标量与速度的 halo 使用三层边带，速度的两个分量一起发送。
 
@@ -72,7 +63,7 @@ flowchart TB
 
 
 
-#### 4.设计思路
+#### 4. W92 积分与异步输出
 
 ##### 模型的架构设计主要分为三部分:(1)初始化阶段与(2)时间积分阶段 (3)异步I/O
 
@@ -166,7 +157,7 @@ variable = h0, ub, vb
 | `yearly_output` | `mean`、`slice`、空 | `mean` 保存年平均，`slice` 保存每个年末的瞬时场。也可用 `year` 表示年平均 |
 | `last_status` | `day`、`month`、`slice`、空 | 最近一个完整日或月的平均场，或最后一个积分步末的瞬时场 |
 | `experiment` | 试验名称、空 | 将名称写入文件名和 NetCDF 全局属性 |
-| `variable` | 逗号或空格分隔的状态变量名 | 从 `mymodule/schedule.py` 中的 `STATE_KEYS` 选择。留空关闭 NetCDF 输出 |
+| `variable` | 逗号或空格分隔的状态变量名 | 从 W92 的 `momentum.state` 选择，例如 `h0, ub, vb`。留空关闭 NetCDF 输出 |
 
 月、年两个选项各自独立，支持用逗号或空格选择多项，留空即关闭该频率。参数名也可写作 `monthly output`、`yearly output` 和 `last status`。省略整个输出段时只做原有诊断。只选最后一天或最后一月的平均时，仅在该完整日或月采集小时样本。
 

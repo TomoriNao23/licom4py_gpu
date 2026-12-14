@@ -1,6 +1,6 @@
 """Shared LICOM4 physics order and calendar for single steps and device batches.
 
-Updated: 2026-12-14. Keep JAX kernels independent of the host calendar.
+Updated: 2026-12-15. Initialization and day changes use the same history reset.
 """
 from datetime import timedelta
 
@@ -21,12 +21,12 @@ def advance_interval(model, old, forcing, topo, vertical, grid):
     t, s = model._adjust(ts['t'], ts['s'], topo, vertical, grid)
     full.update(t=t, s=s, tb=t, sb=s, ist=ts['ist'])
     ok = model._finite(t, s, full['u'], full['v'], full['h0'], full['ub'], full['vb'])
-    # Do not carry transient tendencies and grid-sized work arrays into the loop.
+    # The initialized state defines the carry. Transient tendencies stay local.
     return {k: full[k] for k in old}, ok
 
 
 def midnight(state, zero=np.int32(0)):
-    """ctrl_base.next_step resets the history after the last outer step of a day."""
+    """Initialize the history at a day boundary, retaining any existing transports."""
     return dict(state, isb=zero, isc=zero, ist=zero,
                 up=state['u'], vp=state['v'], tb=state['t'], sb=state['s'],
                 h0p=state['h0'], h0f=state['h0'], h0bf=state['h0'],

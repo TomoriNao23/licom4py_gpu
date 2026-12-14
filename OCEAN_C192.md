@@ -7,6 +7,8 @@
 - [入口](src/licom/main.py)和 [namelist](src/licom/readnamelist/namelist_data.py) 仍然管理试验。运行、测速脚本通过 [ocean_cli.py](scripts/ocean_cli.py) 处理共用选项。只有显式给出的参数才覆盖 namelist。直接传入数据根目录时，分辨率、时间步长与黏性缺省值由 [ocean_model.py](src/licom/ocean_model.py) 统一提供。
 - [ocean_files.py](src/licom/initial/ocean_files.py) 读取六面文件，核对坐标、层厚和变量形状。[ocean.py](src/licom/initial/ocean.py) 处理冷启动、重启和逐日强迫。冷启动及外强迫使用实用盐度，重启使用模式盐度异常。重启的速度和海面高度必须同时存在。
 - [ocean_step.py](src/licom/ocean_step.py) 是完整外强迫模式唯一的物理推进顺序。每步依次执行 READYT、垂混、READYC、正压、斜压、温盐和对流调整。[ocean_perf.py](src/licom/ocean_perf.py) 只负责设备放置、批次执行和定位首次异常。更新算子先后顺序时只需改动 `advance_interval`。
+- [bclinic.py](src/licom/momentum/bclinic.py) 集中管理完整海洋的 RK2 动量积分。`barotropic()` 在每个正压子步累加两套高度，保留末次更新前的边速度。`baroclinic()` 完成三维压强积分、半步与整步速度更新、垂向隐式求解及深度平均流速校正。
+- [initialize](src/licom/initial/ocean.py) 在积分时返回 21 个跨步字段。校验脚本额外保留初始垂向速度和各边速度等中间量，共 34 个字段。初始化和日界共用历史场重置逻辑，日界保留 `utf/vtf`。
 - 一批时间步最多到下一个午夜。有限值检查通过后才提交新状态、强迫和时间。零时按 Fortran 的 `ctrl_base.next_step` 重置历史场和计数器。下一个有效步按新日期更新强迫。如果该步失败，重试仍从同一日期和同一套状态出发。
 - [垂向累加](src/licom/operators/ocean_remap.py) 在 C192 双设备布局下按每组 5 层展开循环。每个设备处理 3 个面，局部带 halo 数组形状为 `(3, 30, 198, 198)`。VINTEG、READYT 的密度矩和 READYC 的水柱校正共享该策略，仍按海面至海底的顺序逐项累加。其他布局保持原循环，不增加 namelist 参数。
 - [ocean_snapshot.py](src/licom/mymodule/ocean_snapshot.py) 写出原生网格诊断场，去掉三层 halo，保留单位、物理配置和来源路径。快照缺少完整的历史状态，不可直接用于续算。[ocean_reference.py](scripts/ocean_reference.py) 将分面 Fortran 流文件组装到同一坐标顺序，在线和离线比较共用一套差值计算。

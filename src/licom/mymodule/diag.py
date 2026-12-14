@@ -6,7 +6,7 @@ Description: Diagnostic methods for LICOM model using native JAX sharding.
 
 Author: Chtholly <mengleshan@mail.iap.ac.cn>
 Created: 2026-03-15
-Updated: 2026-05-14
+Updated: 2026-12-15
 
 REVISION HISTORY:
     15/03/2026 - Refactor from MPI to JAX
@@ -58,12 +58,3 @@ def print_statistics(time_str, rows):
         lines.append(f"Global {field}: {maximum:20.16f}  {minimum:20.16f}  {mean:20.16f}")
     lines.append("------------------------------------------------")
     print("\n".join(lines), flush=True)
-
-
-def add_diag_methods(cls):
-    def print_global_diag(self, time_str):
-        """Print diagnostics for fields previously copied to the host."""
-        print_statistics(time_str, interior_statistics((self.h0, self.ub, self.vb)))
-
-    cls.print_global_diag = print_global_diag
-    return cls

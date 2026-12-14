@@ -4,6 +4,7 @@ Description: Refactored Global-to-Local distribution logic with dynamic
              dimension detection and halo handling for different grid structures.
 
 Author: Chtholly <mengleshan@mail.iap.ac.cn>
+Updated: 2026-12-14. Document the spatial axis order used by get_spec.
 """
 
 # Standard library imports
@@ -57,7 +58,7 @@ class Global2Local:
         Core logic: Dynamically detect dimensions and return PartitionSpec.
         Rules:
           1. Dimension 0 (size == ntile) is constantly mapped to 'tile'
-          2. Skipping dimension 0, the first two dimensions with size > nx_local are mapped to 'x' and 'y' respectively
+          2. After tile and any vertical axis, the two spatial axes map to y, x.
           3. Remaining dimensions are mapped to None (no sharding)
         """
         spec_list = [None] * len(shape)

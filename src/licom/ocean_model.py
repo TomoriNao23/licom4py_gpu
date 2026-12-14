@@ -1,6 +1,6 @@
 """Six-face offline LICOM4 C192, C384 and C768 integrations.
 
-Updated: 2026-12-14. The clock, physics order and snapshot writer are shared
+Updated: 2026-12-15. The persistent fields, clock, physics order and snapshot writer are shared
 by the reference and accelerated paths.
 """
 from datetime import datetime, timedelta
@@ -15,13 +15,13 @@ from licom.initial.ocean import daily_forcing
 from licom.ocean_step import advance_interval, advance_steps, midnight
 from licom.mymodule.ocean_snapshot import write_ocean_snapshot
 from licom.initial.ocean_driver import (
-    adjust, density_step, mapped, mixing_step, pick, prepare_ocean, tracer_step,
+    adjust, density_step, mapped, mixing_step, prepare_ocean, tracer_step,
 )
 from licom.initial.ocean_files import OceanFiles
 from licom.readnamelist.namelist_data import physics_keys
 from licom.readnamelist.validators import validate_physics
 from licom.momentum.readyc import readyc
-from licom.momentum.ocean_rk import baroclinic, barotropic
+from licom.momentum.bclinic import baroclinic, barotropic
 
 
 def ocean_defaults(resolution, hot):
@@ -169,12 +169,11 @@ class OceanModel:
         default = root / ('ng3/INPUT/' + start_time.strftime('%Y%m%d') + '.000000.licom_res.tile{tile}.nc')
         restart = str(restart_path or default) if hot else None
         self.files, self.restart_path, self.grid_path = files, restart, grid_path
-        mesh, self.vertical, self.topo, self.monthly, self.forcing, initial = prepare_ocean(
+        mesh, self.vertical, self.topo, self.monthly, self.forcing, self.state = prepare_ocean(
             files, self.grid, restart, month=start_time.month, day=start_time.day, devices=devices,
-            halo_backend=halo_backend)
+            halo_backend=halo_backend, diagnostics=False)
         if self.topo['vit'].shape != (6, 30, resolution+6, resolution+6):
             raise ValueError('expected six square faces, three halo cells and 30 levels')
-        self.state = pick(initial, 't s tb sb u v up vp ub vb ubp vbp h0 h0p h0f h0bf utf vtf isb isc ist')
         self._daily = mapped(daily_forcing, mesh)
         self._rt = mapped(density_step, mesh)
         self._mix = mapped(mixing_step, mesh)

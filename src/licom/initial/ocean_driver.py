@@ -1,7 +1,9 @@
 """Six-face FP64 reference path with optional whole-face sharding.
 
-2026-12-14: Share the exchange import for tracer transport and convection.
+2026-12-15: Select the integration state inside the mapped initializer.
 """
+from functools import partial
+
 import jax
 import numpy as np
 from jax.sharding import Mesh, PartitionSpec as P
@@ -89,11 +91,13 @@ def mapped(kernel, mesh):
     return jax.jit(apply)
 
 
-def prepare_ocean(files, grid, restart=None, *, month, day, devices=1, halo_backend="jax"):
+def prepare_ocean(files, grid, restart=None, *, month, day, devices=1, halo_backend="jax",
+                  diagnostics=True):
     vertical, kmt, monthly, fields = read_inputs(files, grid['a_pt'], restart)
     mesh = reference_mesh(kmt.shape[1], devices, halo_backend)
     topo = mapped(ocean_topography, mesh)(kmt, vertical, grid)
     monthly = mapped(prepare_forcing, mesh)(monthly, topo, grid)
     forcing = mapped(daily_forcing, mesh)(monthly, topo['vit'], month, day)
-    state = mapped(initialize, mesh)(fields, topo, vertical, grid)
+    init = partial(initialize, diagnostics=diagnostics)
+    state = mapped(init, mesh)(fields, topo, vertical, grid)
     return mesh, vertical, topo, monthly, forcing, state
