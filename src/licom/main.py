@@ -5,12 +5,13 @@ Description: Main entry point for the LICOM Ocean Model. Initializes the model
 
 Author: Chtholly <mengleshan@mail.iap.ac.cn>
 Created: 2025-09-03
-Updated: 2026-03-19
+Updated: 2026-12-14
 
 REVISION HISTORY:
     03/09/2026 - Initial implementation of main program
     04/01/2026 - Added timer
     19/03/2026 - Update timer; refactor imports to package-level paths
+    14/12/2026 - Synchronize the final ocean state before releasing the RCCL communicator.
 """
 
 # Standard library imports
@@ -38,9 +39,11 @@ def main():
     cfg = Namelist.create()
     distributed = initialize(cfg)
     if cfg.case == "ocean":
+        from licom.kernel.native_halo import ocean_session
         from licom.ocean_model import run_ocean
-        with jax_timer("Ocean.run"):
-            run_ocean(cfg)
+        with ocean_session(cfg.halo_backend), jax_timer("Ocean.run"):
+            model = run_ocean(cfg)
+            jax.block_until_ready(model.state)
         return
 
     # Model modules can create JAX arrays during import.

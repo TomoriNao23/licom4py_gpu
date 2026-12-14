@@ -33,13 +33,15 @@ def mixing_step(state, rt, forcing, topo, vertical, grid):
                            ustar=forcing['ustar'])
 
 
-def reference_mesh(n, devices=1):
+def reference_mesh(n, devices=1, halo_backend="jax"):
     if not jax.config.x64_enabled:
         raise ValueError('enable JAX_ENABLE_X64=1 for the reference run')
     if devices not in (1, 2, 3, 6) or devices > jax.local_device_count():
         raise ValueError('use 1, 2, 3 or 6 available local devices for whole-face sharding')
     mesh = Mesh(np.array(jax.local_devices()[:devices]).reshape(devices, 1, 1), ('tile', 'x', 'y'))
-    Communication.configure(3, n, n, mesh, 'jax', node_count=1)
+    if halo_backend not in ("jax", "rccl") or (halo_backend == "rccl" and devices == 1):
+        raise ValueError("Ocean halo requires jax or multi-device rccl")
+    Communication.configure(3, n, n, mesh, halo_backend, node_count=1)
     return mesh
 
 
@@ -87,9 +89,9 @@ def mapped(kernel, mesh):
     return jax.jit(apply)
 
 
-def prepare_ocean(files, grid, restart=None, *, month, day, devices=1):
+def prepare_ocean(files, grid, restart=None, *, month, day, devices=1, halo_backend="jax"):
     vertical, kmt, monthly, fields = read_inputs(files, grid['a_pt'], restart)
-    mesh = reference_mesh(kmt.shape[1], devices)
+    mesh = reference_mesh(kmt.shape[1], devices, halo_backend)
     topo = mapped(ocean_topography, mesh)(kmt, vertical, grid)
     monthly = mapped(prepare_forcing, mesh)(monthly, topo, grid)
     forcing = mapped(daily_forcing, mesh)(monthly, topo['vit'], month, day)

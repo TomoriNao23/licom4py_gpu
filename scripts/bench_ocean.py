@@ -125,7 +125,13 @@ def parse_benchmark(argv=None):
 
 
 def main():
+    from licom.kernel.native_halo import ocean_session
     args, options = parse_benchmark()
+    with ocean_session(options.get('halo_backend', 'jax')):
+        run_benchmark(args, options)
+
+
+def run_benchmark(args, options):
     devices = jax.local_devices()[:options['devices']]
     start = perf_counter()
     base = OceanModel(**options)
@@ -136,6 +142,7 @@ def main():
         raise ValueError('no active wind or heat forcing')
     nbb = getattr(base, 'nbb', 20)
     summary = dict(jax=jax.__version__, platform=devices[0].platform, device=devices[0].device_kind,
+                   halo_backend=options.get('halo_backend', 'jax'),
                    devices=len(devices), job=os.environ.get('SLURM_JOB_ID'), x64=True,
                    hot=base.hot, gm=base.gm, state_shape=list(base.state['t'].shape),
                    resolution=base.state['t'].shape[-1]-6, levels=base.state['t'].shape[1],

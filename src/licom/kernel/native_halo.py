@@ -1,4 +1,5 @@
-"""CUDA transports for cubed-sphere block neighbors and the four-way NCCL exchange."""
+"""Native CUDA and ROCm halo transports. RCCL added 2026-12-14."""
+from contextlib import contextmanager
 import ctypes as ct
 from pathlib import Path
 
@@ -39,15 +40,33 @@ def _init_nccl(lib, mesh_size, local):
     _check(init(uid.ctypes.data, mesh_size, len(local), ordinals, ranks))
 
 
+def _ffi():
+    # Huan's DTK 25.04 JAX 0.4.34 exposes the typed FFI under jax.extend.
+    try:
+        from jax import ffi
+    except ImportError:
+        from jax.extend import ffi
+    return ffi
+
+
+def _exchange(target, result, packet, **attrs):
+    """DTK's 0.4.34 FFI accepts operands directly. Newer JAX returns a callable."""
+    ffi = _ffi()
+    if jax.__version_info__ < (0, 4, 35):
+        return ffi.ffi_call(target, result, packet, has_side_effect=True, **attrs)
+    return ffi.ffi_call(target, result, has_side_effect=True)(packet, **attrs)
+
+
 def _library(name, target, symbol):
-    from jax import ffi
+    ffi = _ffi()
 
     if target not in _registered:
         path = Path(__file__).resolve().parents[2] / "native_halo" / f"liblicom_{name}.so"
         if not path.exists():
             raise RuntimeError(f"Missing {path}. Build it with make native-{name}.")
         lib = ct.CDLL(str(path))
-        ffi.register_ffi_target(target, ffi.pycapsule(getattr(lib, symbol)), platform="CUDA")
+        platform = "ROCM" if name == "rccl" else "CUDA"
+        ffi.register_ffi_target(target, ffi.pycapsule(getattr(lib, symbol)), platform=platform)
         _registered[target] = lib  # Retain the FFI handler while compiled executables exist.
     return _registered[target]
 
@@ -61,12 +80,9 @@ class NcclTransport:
         _init_nccl(self.lib, peers, local)
 
     def exchange(self, packet, *, gather=False):
-        from jax import ffi
-
         shape = (self.peers,) + packet.shape if gather else packet.shape
-        call = ffi.ffi_call(self.target, jax.ShapeDtypeStruct(shape, packet.dtype),
-                            has_side_effect=True)
-        return call(packet, peers=np.int64(self.peers), gather=np.int64(gather))
+        return _exchange(self.target, jax.ShapeDtypeStruct(shape, packet.dtype), packet,
+                         peers=np.int64(self.peers), gather=np.int64(gather))
 
 
 class NeighborPackets:
@@ -86,11 +102,8 @@ class NeighborPackets:
         return self.transfer(outgoing)
 
     def transfer(self, outgoing):
-        from jax import ffi
-
         result = jax.ShapeDtypeStruct((self.recv_capacity,) + outgoing.shape[1:], outgoing.dtype)
-        call = ffi.ffi_call(self.target, result, has_side_effect=True)
-        return call(outgoing, plan=np.int64(self.plan_id))
+        return _exchange(self.target, result, outgoing, plan=np.int64(self.plan_id))
 
     @staticmethod
     def unpack(received, index, rank):
@@ -131,9 +144,15 @@ def configure(name, mesh, plans=None):
     global _active
     if name == "jax" and _active is None:
         return None
-    if name not in ("mpi", "nccl"):
+    if name not in ("mpi", "nccl", "rccl"):
         raise ValueError(f"Unknown or changed halo backend {name!r}")
-    if "cuda" not in str(mesh.devices.flat[0].client.platform_version).lower():
+    version = str(mesh.devices.flat[0].client.platform_version).lower()
+    if name == "rccl":
+        if "rocm" not in version and "hip" not in version:
+            raise ValueError("RCCL requires a ROCm device")
+        if plans is None or jax.process_count() != 1 or mesh.size not in (2, 3, 6):
+            raise ValueError("RCCL requires a single process and a 2/3/6-device neighbor plan")
+    elif "cuda" not in version:
         raise ValueError("The native MPI and NCCL backends require NVIDIA CUDA")
     devices = tuple(mesh.devices.flat)
     layout = (name, devices, plans[0].receive_edge.shape if plans is not None else None)
@@ -152,9 +171,34 @@ def configure(name, mesh, plans=None):
     _active.layout = layout
     if jax.process_index() == 0:
         algorithm = "block neighbors" if plans is not None else "quadrant collectives"
-        print(f"Halo transport: {name} (native CUDA, {mesh.size} mesh devices), {algorithm}",
+        runtime = "HIP" if name == "rccl" else "CUDA"
+        print(f"Halo transport: {name} (native {runtime}, {mesh.size} mesh devices), {algorithm}",
               flush=True)
     return _active
+
+
+def rccl_calls():
+    """Successful non-empty RCCL groups across all local ranks, after caller sync."""
+    if _active is None or _active.layout[0] != "rccl":
+        raise RuntimeError("No active RCCL communicator")
+    calls = _active.lib.licom_rccl_calls
+    calls.argtypes = [ct.c_int]
+    calls.restype = ct.c_uint64
+    return {"halo": calls(0), "boundary": calls(1)}
+
+
+@contextmanager
+def ocean_session(backend):
+    """Keep the communicator alive until the last asynchronous FFI call finishes."""
+    try:
+        yield
+    finally:
+        if backend == "rccl" and _active is not None:
+            try:
+                jax.effects_barrier()
+                print("RCCL groups:", rccl_calls(), flush=True)
+            finally:
+                close()
 
 
 def close():

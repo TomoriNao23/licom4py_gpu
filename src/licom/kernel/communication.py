@@ -5,11 +5,12 @@ Description: Defines communication topology, scheduling, and core halo exchange 
 
 Author: Chtholly <mengleshan@mail.iap.ac.cn>
 Created: 2026-03-14
-Updated: 2026-04-11
+Updated: 2026-12-14
 
 REVISION HISTORY:
     14/03/2026 - Formatting and header updates
     11/04/2026 - Pre-compiled routing tables, eliminated all hot-path if/elif branching
+    14/12/2026 - Use block-neighbor plans for both RCCL halos and shared edges.
 """
 
 # Third-party imports
@@ -269,7 +270,7 @@ class Communication:
         # The four-quadrant NCCL collective has equal-sized slots for all peers.
         # Other native layouts send variable-length blocks to their actual neighbors.
         local_quadrant = quadrant and node_count == 1
-        use_neighbors = backend == "mpi" or (backend == "nccl" and not local_quadrant)
+        use_neighbors = backend in ("mpi", "rccl") or (backend == "nccl" and not local_quadrant)
         if use_neighbors and (shape is None or shape[1] != shape[2] or nx_local != ny_local):
             raise ValueError("Block-neighbor halo requires square faces and px=py")
         cls._face_peer_plan = None

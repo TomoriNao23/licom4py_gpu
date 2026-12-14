@@ -5,7 +5,7 @@ Description: Validation mixin for LICOM namelist configuration, providing
 
 Author: Chtholly <mengleshan@mail.iap.ac.cn>
 Created: 2025-09-03
-Updated: 2025-09-03
+Updated: 2026-12-14. Restrict ocean RCCL to one process driving whole faces.
 """
 
 # Standard library imports
@@ -148,8 +148,14 @@ def validate_namelist_class(cls):
         self._require(self.npz > 0, "npz must be positive")
 
         # device mesh and Slurm layout
-        self._require(self.halo_backend in ("jax", "mpi", "nccl"),
-                      "halo_backend must be jax, mpi, or nccl")
+        if self.case == "ocean":
+            self._require(self.halo_backend in ("jax", "rccl"),
+                          "Ocean halo_backend must be jax or rccl")
+            if self.halo_backend == "rccl":
+                self._require(self.pdev in (2, 3, 6), "Ocean RCCL requires pdev=2, 3 or 6")
+        else:
+            self._require(self.halo_backend in ("jax", "mpi", "nccl"),
+                          "halo_backend must be jax, mpi, or nccl")
         self._require(self.px > 0 and self.py > 0, "px, py must be positive")
         self._require(self.pdev > 0, "pdev must be positive")
         self._require(self.px == self.py, "Rotated cube-face edges require px == py")
@@ -169,8 +175,8 @@ def validate_namelist_class(cls):
         if self.case == "ocean":
             self._require(self.nx in (192, 384, 768) and self.npz == 30 and self.halo == 3,
                           "Ocean requires C192, C384 or C768, npz=30 and halo=3")
-            self._require(self.node == self.process == self.px == self.py == 1
-                          and self.halo_backend == "jax", "Ocean requires one process and whole faces with JAX halo")
+            self._require(self.node == self.process == self.px == self.py == 1,
+                          "Ocean requires node=process=px=py=1 for whole faces")
             self._require(self.rk_barotr == 2 and self.tracer_interval in (None, 1),
                           "Ocean uses RK2 and one tracer update per baroclinic step")
             self._require(7200 % self.baroclinic_dt == 0, "baroclinic_dt must divide 7200 seconds")

@@ -1,4 +1,5 @@
 # LICOM under Slurm on DKRZ (NVIDIA) and Huan (Hygon DCU).
+# 2026-12-14 — Validate the ocean RCCL transport before submitting a Slurm job.
 SHELL := /bin/bash
 .DEFAULT_GOAL := run
 .PHONY: all run slurm simulation benchmark _submit _step _submit_benchmark _benchmark \
@@ -71,7 +72,7 @@ export MKL_NUM_THREADS := 1
 export NUMEXPR_NUM_THREADS := 1
 
 # Read validated, named geometry for the application and the Slurm request.
-ifneq ($(filter-out help clean version install native-mpi native-nccl,$(goals)),)
+ifneq ($(filter-out help clean version install native-mpi native-nccl native-rccl,$(goals)),)
 layout := $(shell "$(PYTHON)" scripts/read_namelist.py --make "$(LICOM_NAMELIST)")
 ifeq ($(strip $(layout)),)
 $(error Could not read the layout from $(LICOM_NAMELIST))
@@ -91,6 +92,19 @@ export XLA_PYTHON_CLIENT_ALLOCATOR ?= platform
 endif
 LICOM_HALO_BACKEND ?= $(or $(NAMELIST_HALO_BACKEND),jax)
 export LICOM_HALO_BACKEND
+# Ocean layout and transport come from the same namelist, including inside the job.
+needs_rccl := $(filter native-rccl,$(goals))
+ifeq ($(IS_OCEAN),1)
+ifneq ($(LICOM_HALO_BACKEND),$(NAMELIST_HALO_BACKEND))
+$(error LICOM_HALO_BACKEND=$(LICOM_HALO_BACKEND) conflicts with ocean [gpu_mesh] halo_backend=$(NAMELIST_HALO_BACKEND))
+endif
+needs_rccl += $(filter rccl,$(LICOM_HALO_BACKEND))
+endif
+ifneq ($(strip $(needs_rccl)),)
+ifneq ($(site)/$(JAX_PLATFORMS),huan/rocm)
+$(error RCCL requires LICOM_SITE=huan and JAX_PLATFORMS=rocm)
+endif
+endif
 slurm_mpi := $(if $(filter mpi,$(LICOM_HALO_BACKEND)),pmix_v3,none)
 field_file = field/duogrid_C$(GRID_NX).npz
 ifeq ($(site),dkrz)
@@ -133,12 +147,13 @@ benchmark: _benchmark
 endif
 
 _check_resources:
-ifeq ($(IS_OCEAN),1)
-	@test "$(LICOM_HALO_BACKEND)" = jax || { echo "Ocean requires LICOM_HALO_BACKEND=jax." >&2; exit 1; }
-endif
+ifneq ($(IS_OCEAN),1)
 	@case "$(LICOM_HALO_BACKEND)" in jax|mpi|nccl) ;; *) echo "Unknown LICOM_HALO_BACKEND" >&2; exit 1 ;; esac
+endif
 ifneq ($(LICOM_HALO_BACKEND),jax)
+ifneq ($(LICOM_HALO_BACKEND),rccl)
 	@test "$(JAX_PLATFORMS)" = cuda || { echo "Native halo requires NVIDIA CUDA." >&2; exit 1; }
+endif
 	@test -r src/native_halo/liblicom_$(LICOM_HALO_BACKEND).so || \
 	    { echo "Build the backend with make native-$(LICOM_HALO_BACKEND)." >&2; exit 1; }
 ifeq ($(LICOM_HALO_BACKEND),mpi)
@@ -203,10 +218,13 @@ _benchmark: _check_resources _check_benchmark _check_grid
 	    --short-days "$(SHORT_DAYS)" --long-days "$(LONG_DAYS)" --output "$(BENCHMARK_DIR)"
 endif
 
-.PHONY: native-mpi native-nccl
+.PHONY: native-mpi native-nccl native-rccl
 native-mpi native-nccl:
 	@test "$(site)" = dkrz || { echo "Native halo build requires the DKRZ CUDA environment." >&2; exit 1; }
 	export LICOM_HALO_BACKEND=$(@:native-%=%) && source ./env.sh && bash src/native_halo/build.sh "$$LICOM_HALO_BACKEND"
+
+native-rccl:
+	export LICOM_HALO_BACKEND=rccl && source ./env.sh && bash src/native_halo/build.sh rccl
 
 field:
 	@mkdir -p field
@@ -223,6 +241,7 @@ help:
 	@echo "make run | slurm      Submit a model job, or start a step in the current allocation"
 	@echo "make benchmark        Compare layouts in the same allocation (SHORT_DAYS=1 LONG_DAYS=2)"
 	@echo "make native-mpi | native-nccl   Build an optional CUDA halo transport"
+	@echo "make native-rccl      Build Huan ROCm ocean halo (2, 3 or 6 DCUs)"
 	@echo "make simulation       Run the namelist layout on logical CPU devices"
 	@echo "make field | status   Generate the grid or inspect the configuration"
 	@echo "Set LICOM_SITE=dkrz|huan to override detection. Override NAMELIST or LICOM_* per job."

@@ -123,7 +123,7 @@ make
 
 #### DKRZ 和 Huan 的 Slurm 运行配置
 
-在项目根目录运行。`env.sh` 负责选择站点并加载运行环境，Makefile 集中设置分区、账户和资源申请。登录节点执行 `make run` 会提交作业，已有 allocation 中执行同一条命令会启动 `srun`。默认 JAX 与可选 NCCL 后端使用 `--mpi=none`，GPU-aware MPI 后端使用 `--mpi=pmix_v3`。多进程通过 `jax.distributed.initialize` 建立通信。在 DKRZ，Makefile 为每个多进程 Slurm 步骤预留协调器端口。随项目提供的 `scripts/namelist` 默认在单节点用一个进程运行 C1536，使用一张卡。运行其他布局时用 `make run NAMELIST=路径` 选择配置。
+在项目根目录运行。`env.sh` 负责选择站点并加载运行环境，Makefile 集中设置分区、账户和资源申请。登录节点执行 `make run` 会提交作业，已有 allocation 中执行同一条命令会启动 `srun`。默认 JAX 与可选 NCCL、RCCL 后端使用 `--mpi=none`，GPU-aware MPI 后端使用 `--mpi=pmix_v3`。多进程通过 `jax.distributed.initialize` 建立通信。在 DKRZ，Makefile 为每个多进程 Slurm 步骤预留协调器端口。随项目提供的 `scripts/namelist` 默认在单节点用一个进程运行 C1536，使用一张卡。运行其他布局时用 `make run NAMELIST=路径` 选择配置。
 
 | 站点 | 加速器环境 | GPU 分区 / GRES | CPU 模拟分区 |
 |---|---|---|---|
@@ -213,7 +213,9 @@ DKRZ 的 C1536 四进程初始化需要为同节点上的多个进程预留主�
 
 #### 在 namelist 中选择 halo 通信
 
-`[gpu_mesh]` 中的 `halo_backend` 可取 `jax`、`mpi` 或 `nccl`。默认值为 `jax`。下面的设置在 DKRZ 一个节点上启动四个进程，每个进程绑定一张 GPU。
+默认通信后端为 `jax`。真实海洋试验（`case = ocean`）可在海光 DCU 上用 `make native-rccl` 编译原生邻居通信，并在原有 `[gpu_mesh]` 中选择 `halo_backend = rccl`。参见[海光 RCCL 编译与真实海洋短测](OCEAN_C192.md#huan-rccl)。
+
+W92 试验支持 `jax`、`mpi` 或 `nccl`。下面的设置在 DKRZ 一个节点上启动四个进程，每个进程绑定一张 GPU。
 
 ```ini
 [gpu_mesh]
@@ -232,15 +234,16 @@ make native-mpi
 make run NAMELIST=scripts/namelist
 ```
 
-| halo_backend | 设备和布局 | halo 交换 |
+| Backend | Platform and layout | Halo exchange |
 |---|---|---|
-| `jax` | Huan DCU、DKRZ NVIDIA GPU 或 CPU，各种受支持的网格布局 | 通过 JAX 编译器执行通信，可用一个进程驱动多卡 |
-| `mpi` | DKRZ NVIDIA GPU，每个进程一张卡，`px=py`，`pdev` 取 1、2、3 或 6 | GPU-aware MPI 直接向实际拥有相邻边条和对角块的进程收发 |
-| `nccl` | DKRZ NVIDIA GPU，支持上述面间与面内分解，可单进程多卡或每进程一卡 | 在 JAX 的 CUDA 流上按实际邻居合并 `ncclSend` 和 `ncclRecv`。单节点四卡 `(pdev, px, py) = (1, 2, 2)` 沿用专用集体通信。首次使用前运行 `make native-nccl` |
+| `jax` | Huan DCU, DKRZ NVIDIA GPU or CPU, supported layouts | JAX collectives, including one process driving multiple devices |
+| `rccl` | Huan DCU, ocean only, one process, 2/3/6 DCUs | HIP stream, packed neighbor transfers for halos and shared edges |
+| `mpi` | W92 on DKRZ NVIDIA GPUs, one per process, `px=py`, `pdev=1/2/3/6` | GPU-aware MPI with edge and corner neighbors |
+| `nccl` | W92 on DKRZ NVIDIA GPUs, one process per GPU or multiple GPUs per process | Grouped NCCL sends and receives on CUDA streams. Single-node `(pdev, px, py) = (1, 2, 2)` uses dedicated collectives. Build with `make native-nccl`. |
 
 MPI 在初始化时从立方球拓扑生成两份邻接表。完整 halo 按接收块的方向打包四边和有效对角，物理立方体顶点沿用模型的原值。C-grid 通量同步只打包物理面接缝。每次交换先挂出各邻居的 `MPI_Irecv`，再向每个有数据的远端进程提交一个 `MPI_Isend`，最后用 `MPI_Waitall` 等待完成。同一进程内的块通过 GPU 设备内复制交换数据。NCCL 的邻居路径复用相同的几何打包方案，以设备 ordinal 缓存各 GPU 的收发表，且在本卡复制本地块。节点间 JAX 初始化由 Slurm 和 `jax.distributed.initialize` 完成。
 
-DKRZ 的 `env.sh` 为 MPI 加载 `openmpi/4.1.8-nvhpc-25.3` 和配套的 UCX。MPI 启动时检查线程级别、CUDA 支持和进程顺序，直接收发 GPU 缓冲区。NCCL 版编译使用项目 Python 环境的 CUDA 12 和 NCCL 头文件，`ncclAlltoAll` 需要 NCCL 2.28.3 或更新版本。临时试验也可在 `make run` 命令上指定 `LICOM_HALO_BACKEND`，它优先于 namelist。
+DKRZ 的 `env.sh` 为 MPI 加载 `openmpi/4.1.8-nvhpc-25.3` 和配套的 UCX。MPI 启动时检查线程级别、CUDA 支持和进程顺序，直接收发 GPU 缓冲区。NCCL 版编译使用项目 Python 环境的 CUDA 12 和 NCCL 头文件，`ncclAlltoAll` 需要 NCCL 2.28.3 或更新版本。W92 可在 `make run` 命令上用 `LICOM_HALO_BACKEND` 覆盖 namelist。真实海洋试验要求两者一致。
 
 
 DKRZ 的 MPI 使用同一个 GPU-aware 点对点插件。单节点多进程时，启动环境默认设置 `UCX_TLS=self,sm,cuda`，使节点内 GPU 消息可以直接通过 CUDA IPC 交换。两个 A100 进程间 36–216 KiB 的消息曾被 UCX 自动路由至 InfiniBand 网卡。单节点单进程保留原始传输设置。

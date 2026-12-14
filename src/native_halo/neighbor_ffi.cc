@@ -1,13 +1,19 @@
 // XLA uses dense local storage. The native transport uses the valid neighbor segments.
+#ifdef LICOM_USE_RCCL
+#include <hip/hip_runtime_api.h>
+using NeighborStream = hipStream_t;
+#else
 #include <cuda_runtime_api.h>
+using NeighborStream = cudaStream_t;
+#endif
 #include <xla/ffi/api/ffi.h>
 
 namespace ffi = xla::ffi;
-extern "C" const char* licom_neighbor_exchange(cudaStream_t, const void*, void*,
+extern "C" const char* licom_neighbor_exchange(NeighborStream, const void*, void*,
                                                size_t unit_bytes, size_t send_capacity,
                                                size_t recv_capacity, int plan_id);
 
-static ffi::Error exchange(cudaStream_t stream, ffi::AnyBuffer send,
+static ffi::Error exchange(NeighborStream stream, ffi::AnyBuffer send,
                            ffi::Result<ffi::AnyBuffer> recv, int64_t plan) {
     auto in = send.dimensions();
     auto out = recv->dimensions();
@@ -26,5 +32,5 @@ static ffi::Error exchange(cudaStream_t stream, ffi::AnyBuffer send,
 }
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(licom_neighbor_ffi, exchange,
-    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
+    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<NeighborStream>>()
                     .Arg<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>().Attr<int64_t>("plan"));

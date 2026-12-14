@@ -54,7 +54,7 @@ cfg=scripts/namelist.c192
 
 **[time_params]**  起始日期为 `start_year`、`start_month` 和 `start_day`，海洋试验从零时起算。用原来的 `integration_years`、`integration_months`、`integration_days`、`integration_hours`、`integration_minutes`、`integration_seconds` 组合时长。从 2115 年元旦起的五个公历年包含 2116 闰日，共 1,826 天、131,472 步。
 
-**[grid] 和 [gpu_mesh]**  每面边长 `nx = ny`，取 192、384 或 768，`npz = 30`、`halo = 3`。完整海洋按整面分片，`pdev` 选择 1、2、3 或 6 张本地设备，`px = py = node = process = 1`，`halo_backend = jax`。
+**[grid] 和 [gpu_mesh]**  每面边长 `nx = ny`，取 192、384 或 768，`npz = 30`、`halo = 3`。完整海洋按整面分片，`px = py = node = process = 1`。默认 `halo_backend = jax`，`pdev` 可取 1、2、3 或 6。海光 ROCm 可选 [`halo_backend = rccl`](#huan-rccl)，要求 2、3 或 6 张本地 DCU。
 
 **[output]**  `snapshot` 相对配置文件目录解析，`{end}` 按原有日历计算的结束时刻展开。驱动仅写一个终态物理快照，已有文件受到保护。生产作业的历史量重启和中间快照由数据目录下 `continuation/annual/jobs` 的独立驱动保存。
 
@@ -98,6 +98,38 @@ cfg=scripts/namelist.c192
 DKRZ 的 `licom4` 为 21db802。login01 在 `/data/yyq/data01/mls/paper01/c192/licom` 的工作树基于 199e9fb，包含本地改动。六进程参考程序在 DKRZ 用同一套 FMS 和 Intel 编译器重建，按实际工作树的源码差异构建变体。使用每面一个 MPI 进程，保留输入的水平网格和垂向层数。原算例的并行布局、历史二进制和所有长期输出没有逐一复现。
 
 在两份源码中，水平黏性和斜压 LMARS2 波速有明确差异。给定 `AM_HOR=60000`，DKRZ 版本将水平黏性项再乘 `a_da/dtc`，C192 内区该因子约 121 万到 278 万。两组实场都在首轮正压后出现非有限速度。只切换黏性公式的热启动副本与 login01 版到正压为止的 14 个正压场内区逐点相同。后续斜压波速仍有差别。运行入口因此采用 login01 的水平黏性和 3 m/s 斜压波速。底层算子保留 DKRZ 的 `a_da/dtc` 和 `celerity/NBB` 选项，便于另作参数试验。两处 Fortran 原工程和默认 W92 namelist 均保留。
+
+<a id="huan-rccl"></a>
+
+## 海光 DCU 的原生 RCCL 通信
+
+2026-12-14。使用单节点单进程，由 JAX 按整面分片。原生库在 HIP 流上分别交换三层 halo 和物理共边，跨卡数据按邻居打包，卡内数据直接复制。C192 的 2 卡和 3 卡配置已实测，6 卡仅验证了分片和路由。
+
+在计算节点可见的 AI 区目录操作。编译和运行须使用同一个 JAX 环境，包含对应的 `jaxlib` FFI 头文件和 `netCDF4`。站点默认使用 `/opt/dtk`，其他 DTK 安装可设置 `DTK_ROOT` 并加载匹配的运行库。更新 DTK 或 JAX 后重新编译。
+
+```bash
+export LICOM_SITE=huan JAX_PLATFORMS=rocm
+source ./env.sh
+make native-rccl
+```
+
+使用现有 C192 热启动配置的副本。下例假设网格度量、`inputdata/` 和 `ng3/INPUT/` 都在项目根目录的 `data/` 下。将 `root` 改为实际输入根目录。用 `integration_seconds` 替换原来的五年时长，得到跨午夜的 75 步试验。输出快照路径须尚未存在。
+
+```bash
+cfg=scripts/namelist.c192.rccl
+sed -e 's|^root = .*|root = ../data|' \
+    -e 's/^integration_years = .*/integration_seconds = 90000/' \
+    -e 's/^halo_backend = .*/halo_backend = rccl/' \
+    -e 's/^pdev = .*/pdev = 2/' \
+    -e 's|^snapshot = .*|snapshot = ../output/C192_rccl_{end}.nc|' \
+    scripts/namelist.c192 > "$cfg"
+make status NAMELIST="$cfg"
+make run NAMELIST="$cfg"
+```
+
+应在日志中看到 `Halo transport: rccl (native HIP, ...)`，退出前的 `RCCL groups` 会列出各卡成功提交的跨卡通信组数之和。完整积分中 `halo` 与 `boundary` 均应大于零。缺少动态库、平台不符或环境变量 `LICOM_HALO_BACKEND` 与 namelist 冲突时程序会报错。做对照时保持其余参数不变，使用 `halo_backend = jax` 并另选输出路径。
+
+在 DTK 25.04.4、JAX 0.4.34、RCCL 2.22.3 的海光节点上，使用 C192 真实地形、2115 年热启动、外强迫和 GM90 进行两轮交叉测试。每轮在同一节点先后运行两个后端，第二轮交换启动顺序。2 卡和 3 卡的 8 次积分在第 1、6、72 和 75 步的 21 个状态量及 9 个强迫量逐位一致。末时刻回读的 7 个物理场也一致。这些验证只覆盖 25 个模式小时。
 
 ## 输入和参考数据
 

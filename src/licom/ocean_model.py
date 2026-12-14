@@ -38,6 +38,8 @@ def ocean_options(cfg):
     """Translate the project's validated Namelist to the numerical driver."""
     if cfg.case != 'ocean':
         raise ValueError('select [run_params] case = ocean')
+    if os.getenv('LICOM_HALO_BACKEND', cfg.halo_backend) != cfg.halo_backend:
+        raise ValueError('LICOM_HALO_BACKEND disagrees with [gpu_mesh] halo_backend')
     n = cfg.nx
     start = cfg._start_datetime
 
@@ -64,7 +66,8 @@ def ocean_options(cfg):
     restart = tile('restart', 'ng3/INPUT/{date}.000000.licom_res.tile{tile}.nc') if cfg.hot else None
     return dict(root=root, resolution=n, start_time=start, grid_path=metrics, files=files,
                 restart_path=restart, hot=cfg.hot, gm=cfg.isopyc_gm, devices=cfg.pdev,
-                dtc=cfg.baroclinic_dt, dtb=cfg.barotropic_dt, **cfg.ocean_physics)
+                halo_backend=cfg.halo_backend, dtc=cfg.baroclinic_dt, dtb=cfg.barotropic_dt,
+                **cfg.ocean_physics)
 
 
 def run_ocean(cfg, *, dry_run=False):
@@ -83,8 +86,6 @@ def run_ocean(cfg, *, dry_run=False):
             print(k, v)
     if dry_run:
         return
-    if os.getenv('LICOM_HALO_BACKEND', cfg.halo_backend) != 'jax':
-        raise ValueError('ocean requires LICOM_HALO_BACKEND=jax')
     if output:
         if output.exists():
             raise FileExistsError(output)
@@ -127,7 +128,7 @@ class OceanModel:
                  resolution=192, dtc=None, dtb=None, am_hor=None, restoring_days=10.,
                  restart_path=None, files=None, start_time=datetime(2115, 1, 1),
                  lmars2_speed=3., iso_ldd97=True, iso_bf=True, ahisop=1000.,
-                 gm_bf_scale=2000., gm_constant=500.):
+                 gm_bf_scale=2000., gm_constant=500., halo_backend='jax'):
         defaults = ocean_defaults(resolution, hot)
         self.resolution = resolution
         dtc = defaults['baroclinic_dt'] if dtc is None else dtc
@@ -169,7 +170,8 @@ class OceanModel:
         restart = str(restart_path or default) if hot else None
         self.files, self.restart_path, self.grid_path = files, restart, grid_path
         mesh, self.vertical, self.topo, self.monthly, self.forcing, initial = prepare_ocean(
-            files, self.grid, restart, month=start_time.month, day=start_time.day, devices=devices)
+            files, self.grid, restart, month=start_time.month, day=start_time.day, devices=devices,
+            halo_backend=halo_backend)
         if self.topo['vit'].shape != (6, 30, resolution+6, resolution+6):
             raise ValueError('expected six square faces, three halo cells and 30 levels')
         self.state = pick(initial, 't s tb sb u v up vp ub vb ubp vbp h0 h0p h0f h0bf utf vtf isb isc ist')

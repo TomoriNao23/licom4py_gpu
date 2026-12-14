@@ -1,4 +1,5 @@
 """Unified W92 and forced-ocean configuration, calendar and active switches."""
+# 2026-12-14 — Check ocean RCCL layout and launcher selection without a Slurm allocation.
 from configparser import ConfigParser
 from dataclasses import replace
 from datetime import datetime
@@ -115,6 +116,53 @@ class OceanNamelistTests(unittest.TestCase):
                 self.assertEqual(int(layout['DEVICES']), ocean_options(cfg)['devices'])
                 self.assertEqual(layout['NAMELIST_HALO_BACKEND'], 'jax')
                 self.assertEqual((layout['NODES'], layout['RANKS']), ('1', '1'))
+
+    def test_ocean_rccl_whole_faces(self):
+        for path, devices in ((C192, 2), (C384, 3), (C768, 6)):
+            config = self.edited(path, gpu_mesh={'halo_backend': 'rccl', 'pdev': str(devices)})
+            cfg = Namelist.create(config)
+            self.assertEqual((cfg.halo_backend, cfg.pdev), ('rccl', devices))
+        for layout in (dict(pdev=1), dict(pdev=4), dict(process=2), dict(node=2, process=2),
+                       dict(px=2, py=2)):
+            with self.subTest(layout=layout), self.assertRaises(CONFIG_ERRORS):
+                Namelist.create(C192, halo_backend='rccl', **layout)
+        for path, backend in ((W92, 'rccl'), (C192, 'mpi'), (C192, 'nccl')):
+            with self.subTest(backend=backend), self.assertRaisesRegex(NamelistError, 'halo_backend'):
+                Namelist.create(path, halo_backend=backend)
+
+    @staticmethod
+    def make_preview(target, path, *, site='huan', platform='rocm', backend=None):
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(('LICOM_', 'SLURM_', 'MAKEFLAGS', 'MAKEOVERRIDES'))}
+        if backend is not None:
+            env['LICOM_HALO_BACKEND'] = backend
+        return subprocess.run(['make', '-n', target, f'NAMELIST={path}', f'LICOM_SITE={site}',
+                               f'JAX_PLATFORMS={platform}', f'LICOM_PYTHON={sys.executable}'],
+                              cwd=ROOT, env=env, capture_output=True, text=True)
+
+    def test_make_rccl_launch_and_build(self):
+        path = self.edited(gpu_mesh={'halo_backend': 'rccl', 'pdev': '3'})
+        for target in ('_step', '_benchmark'):
+            result = self.make_preview(target, path)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('src/native_halo/liblicom_rccl.so', result.stdout)
+            for flag in ('--mpi=none', '--nodes=1', '--ntasks=1', '--gres=dcu:3'):
+                self.assertIn(flag, result.stdout.split())
+        result = self.make_preview('native-rccl', path.with_name('unused.ini'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('bash src/native_halo/build.sh rccl', result.stdout)
+
+    def test_make_rccl_rejects_mismatch_before_submission(self):
+        path = self.edited(gpu_mesh={'halo_backend': 'rccl'})
+        for target in ('run', 'native-rccl'):
+            for site, platform in (('huan', 'cpu'), ('dkrz', 'cuda')):
+                result = self.make_preview(target, path, site=site, platform=platform)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('JAX_PLATFORMS=rocm', result.stderr)
+        for config, backend in ((path, 'jax'), (C192, 'rccl')):
+            result = self.make_preview('run', config, backend=backend)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('conflicts with ocean', result.stderr)
 
     def test_custom_path_and_coefficients(self):
         path = self.edited(

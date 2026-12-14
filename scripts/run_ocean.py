@@ -79,8 +79,13 @@ def parse_run(argv=None):
 
 
 def main():
+    from licom.kernel.native_halo import ocean_session
     args, cfg = parse_run()
-    model = run_ocean(cfg, dry_run=args.dry_run)
+    with ocean_session(cfg.halo_backend):
+        model = run_ocean(cfg, dry_run=args.dry_run)
+        if cfg.halo_backend == 'rccl' and not args.dry_run:
+            import jax
+            jax.block_until_ready(model.state)
     if args.dry_run:
         return
     if args.compare:
