@@ -24,7 +24,7 @@ def density_step(state, forcing, topo, vertical, grid):
                   **pick(forcing, 'psa swv nswv'),
                   **pick(vertical, 'to so po c odzt dzp zkt'),
                   **pick(topo, 'vit ohbt hbx hby boundary_x boundary_y'),
-                  **pick(grid, 'rdx rdy'))._asdict()
+                  **pick(grid, 'rdx rdy'), wet_boundaries='open_x' in topo)._asdict()
 
 
 def mixing_step(state, rt, forcing, topo, vertical, grid):
@@ -51,7 +51,7 @@ def tracer_step(state, mixing, forcing, topo, vertical, grid, *, gm=False,
                 dts=1200., gamma=1. / (10 * 86400.), iso_ldd97=True, iso_bf=True,
                 ahisop=1000., gm_bf_scale=2000., gm_constant=500.):
     from licom.tracer.ocean_ts import tracer_ts
-    scalar, _ = exchanges(grid)
+    scalar, _ = exchanges(grid, topo=topo)
     options = {}
     if gm:
         from licom.isopyc import isopyc_mixing, isoflux
@@ -68,7 +68,7 @@ def tracer_step(state, mixing, forcing, topo, vertical, grid, *, gm=False,
 
 def adjust(t, s, topo, vertical, grid):
     from licom.tracer.ocean_ts import convection
-    scalar, _ = exchanges(grid)
+    scalar, _ = exchanges(grid, topo=topo)
     return convection(t, s, topo, vertical, ext_scalar=scalar)
 
 
@@ -92,10 +92,11 @@ def mapped(kernel, mesh):
 
 
 def prepare_ocean(files, grid, restart=None, *, month, day, devices=1, halo_backend="jax",
-                  diagnostics=True):
+                  diagnostics=True, wet_boundaries=False):
     vertical, kmt, monthly, fields = read_inputs(files, grid['a_pt'], restart)
     mesh = reference_mesh(kmt.shape[1], devices, halo_backend)
-    topo = mapped(ocean_topography, mesh)(kmt, vertical, grid)
+    build = partial(ocean_topography, wet_boundaries=wet_boundaries)
+    topo = mapped(build, mesh)(kmt, vertical, grid)
     monthly = mapped(prepare_forcing, mesh)(monthly, topo, grid)
     forcing = mapped(daily_forcing, mesh)(monthly, topo['vit'], month, day)
     init = partial(initialize, diagnostics=diagnostics)

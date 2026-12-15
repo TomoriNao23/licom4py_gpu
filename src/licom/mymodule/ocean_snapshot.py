@@ -12,7 +12,7 @@ def write_ocean_snapshot(model, output):
         for name, length in [('tile', 6), ('z', 30), ('i', model.resolution), ('j', model.resolution)]:
             ds.createDimension(name, length)
         ds.model_time = model.time.isoformat()
-        ds.physics = 'login01'
+        ds.physics = 'login01_wet' if model.physics.get('wet_boundaries') else 'login01'
         ds.dtc_seconds = model.dtc
         ds.dtb_seconds = model.dtb
         ds.start_time = model.start_time.isoformat()

@@ -10,7 +10,7 @@ import jax.numpy as jnp
 
 from licom.constants import GRAVITY
 from licom.operators.eos import OD0, dens, pdensity, thermal
-from licom.operators.ocean_remap import vertical_sum_unroll
+from licom.operators.ocean_remap import vertical_sum_unroll, scalar_edges
 
 
 class ReadyT(NamedTuple):
@@ -109,7 +109,7 @@ def _integrals(gx, gy, gg, vit, dzp, zkt, ohbt):
 
 def readyt(t, s, tb, sb, *, h0, h0f, utf, vtf, psa, swv, nswv, to, so, po, c,
            odzt, dzp, zkt, vit, ohbt, hbx, hby, rdx, rdy, boundary_x, boundary_y,
-           cp_ocean=3989.24495292815):
+           cp_ocean=3989.24495292815, wet_boundaries=False):
     """Compute READYT for test_case <= 0 on a padded block with a 3-cell halo.
 
     T,S are the current tracer fields (AT). TB,SB are the lagged fields
@@ -159,10 +159,14 @@ def readyt(t, s, tb, sb, *, h0, h0f, utf, vtf, psa, swv, nswv, to, so, po, c,
     dlu = jnp.concatenate((jnp.stack((avg, moment), axis=-3), gx[..., 2:, :, :]), axis=-3)
     dlv = jnp.concatenate((jnp.stack((wgp, slope), axis=-3), gy[..., 2:, :, :]), axis=-3)
 
-    xf = _scalar_faces(psa, boundary_x[..., 0, :, :])
-    # Wet y-face codes are one less than the corresponding x-face codes.
-    ycode = boundary_y[..., 0, :, :].swapaxes(-1, -2)
-    yf = _scalar_faces(psa.swapaxes(-1, -2), ycode + 1).swapaxes(-1, -2)
+    if wet_boundaries:
+        xf, yf = (a[..., 3:-2, 3:-2] for a in
+                  scalar_edges(psa, boundary_x, boundary_y, coastal=True))
+    else:
+        xf = _scalar_faces(psa, boundary_x[..., 0, :, :])
+        # Wet y-face codes are one less than the corresponding x-face codes.
+        ycode = boundary_y[..., 0, :, :].swapaxes(-1, -2)
+        yf = _scalar_faces(psa.swapaxes(-1, -2), ycode + 1).swapaxes(-1, -2)
     dx, dy = _gradient(xf, yf, rdx, rdy, surface)
     return ReadyT(h0f, h0, utf, vtf, rho, rict, ricdt, gg, dlu, dlv, buoytur,
                   buoysol, pxb, pyb, wgp, whx, why, -OD0 * dx, -OD0 * dy)

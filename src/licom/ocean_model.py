@@ -128,7 +128,7 @@ class OceanModel:
                  resolution=192, dtc=None, dtb=None, am_hor=None, restoring_days=10.,
                  restart_path=None, files=None, start_time=datetime(2115, 1, 1),
                  lmars2_speed=3., iso_ldd97=True, iso_bf=True, ahisop=1000.,
-                 gm_bf_scale=2000., gm_constant=500., halo_backend='jax'):
+                 gm_bf_scale=2000., gm_constant=500., halo_backend='jax', wet_boundaries=False):
         defaults = ocean_defaults(resolution, hot)
         self.resolution = resolution
         dtc = defaults['baroclinic_dt'] if dtc is None else dtc
@@ -138,7 +138,8 @@ class OceanModel:
                 and int(dtc) == dtc and int(dtb) == dtb):
             raise ValueError('require whole seconds, IDTB dividing IDTC, and IDTC dividing 7200 s')
         self.gm = defaults['isopyc_gm'] if gm is None else gm
-        parameters = dict(am_hor=am_hor, restoring_days=restoring_days, lmars2_speed=lmars2_speed,
+        parameters = dict(wet_boundaries=wet_boundaries, am_hor=am_hor,
+                          restoring_days=restoring_days, lmars2_speed=lmars2_speed,
                           iso_ldd97=iso_ldd97, iso_bf=iso_bf, ahisop=ahisop,
                           gm_bf_scale=gm_bf_scale, gm_constant=gm_constant)
         self.physics = {key: parameters[key] for key in physics_keys(self.gm, iso_bf)}
@@ -171,7 +172,7 @@ class OceanModel:
         self.files, self.restart_path, self.grid_path = files, restart, grid_path
         mesh, self.vertical, self.topo, self.monthly, self.forcing, self.state = prepare_ocean(
             files, self.grid, restart, month=start_time.month, day=start_time.day, devices=devices,
-            halo_backend=halo_backend, diagnostics=False)
+            halo_backend=halo_backend, diagnostics=False, wet_boundaries=wet_boundaries)
         if self.topo['vit'].shape != (6, 30, resolution+6, resolution+6):
             raise ValueError('expected six square faces, three halo cells and 30 levels')
         self._daily = mapped(daily_forcing, mesh)

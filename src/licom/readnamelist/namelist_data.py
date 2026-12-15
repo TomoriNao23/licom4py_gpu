@@ -101,6 +101,7 @@ class Namelist(TimeConfig, LoaderMixin):
     ts: str = field(default="", metadata={"section": "input", "raw": True, "when": {"hot": False}})
 
     # [physics] order also establishes which controls are active while parsing.
+    wet_boundaries: bool = field(default=False, metadata={"section": "physics"})
     am_hor: float = field(default=60000., metadata={"section": "physics"})
     restoring_days: float = field(default=10., metadata={"section": "physics"})
     lmars2_speed: float = field(default=3., metadata={"section": "physics"})

@@ -23,6 +23,7 @@ from licom.operators.eos import OD0
 from licom.operators.invtri import invtriu
 from licom.operators.ocean_remap import (
     get_celerity, projected_transports, scalar_edges, vector_trans_barotr, vinteg,
+    limited_jump, _pad, _band, _vector_sides,
 )
 from licom.momentum.readyc import (
     advection_2d, divergence, hmix_momentum, get_dl, verticalvis, boundary,
@@ -41,13 +42,26 @@ def _grad(x, y, wet, grid):
 
 def gradient(scalar, topo, grid):
     wet = topo['vit'] if scalar.ndim == 4 else topo['vit'][:, 0]
-    x, y = scalar_edges(scalar, topo['boundary_x'], topo['boundary_y'])
+    if 'open_x' in topo and scalar.ndim == 4:
+        # Match the two wet-cell face pressure in READYT and the
+        # midpoint normal speeds at each level. A closed face contributes
+        # the water-side pressure and no jump across the solid boundary.
+        def wet_grad(opened, metric, axis):
+            delta = jnp.where(opened, scalar - jnp.roll(scalar, 1, axis), 0)
+            grad = .5 * (delta + jnp.roll(delta, -1, axis)) * metric[:, None]
+            return jnp.pad(grad[..., 3:-3, 3:-3], ((0, 0), (0, 0), (3, 3), (3, 3)))
+        return (wet_grad(topo['open_x'], grid['rdx'], -2),
+                wet_grad(topo['open_y'], grid['rdy'], -1))
+    x, y = scalar_edges(scalar, topo['boundary_x'], topo['boundary_y'], coastal='open_x' in topo)
     return _grad(x, y, wet, grid)
 
 
 def lmars_pgf(u, v, cx, cy, topo, grid):
     """LMARS.get_pgf_vis differentiates pressure jumps only on interior A cells."""
     wet = topo['vit'] if u.ndim == 4 else topo['vit'][:, 0]
+    if 'open_x' in topo:
+        return _grad(.5 * cx * limited_jump(u, wet, -2), .5 * cy * limited_jump(v, wet, -1),
+                     wet, grid)
     ue, uw = Poly.vector_ew(u)
     vn, vs = Poly.vector_ns(v)
     x = .5 * cx * (jnp.roll(ue, 1, axis=-2) - uw)
@@ -55,8 +69,38 @@ def lmars_pgf(u, v, cx, cy, topo, grid):
     return _grad(x, y, wet, grid)
 
 
+def external_forces(h, u, v, cx, cy, topo, grid):
+    """Pair the surface pressure gradient with the mean C-face transport.
+
+    On a uniform metric the two neighbours each contribute half the face
+    work H_face * u_face * delta(eta). Scale by the receiving column depth.
+    Wall reflection opposes the incident velocity, with no mass flux.
+    """
+    wet = topo['vit'][:, 0]
+    inv = topo['ohbt']
+
+    def axis_force(a, c, depth, metric, axis):
+        diff = jnp.where(depth > 0, depth * (h - jnp.roll(h, 1, axis)), 0.)
+        grad = .5 * inv * (diff + jnp.roll(diff, -1, axis)) * metric
+        scale = jnp.where(depth > 0, depth, jnp.maximum(topo['dzph'], jnp.roll(topo['dzph'], 1, axis)))
+        stress = .5 * c * scale * limited_jump(a, wet, axis)
+        diss = inv * (jnp.roll(stress, -1, axis) - stress) * metric
+        return grad, diss
+
+    gx, px = axis_force(u, cx, topo['dzph_x'], grid['rdx'], -2)
+    gy, py = axis_force(v, cy, topo['dzph_y'], grid['rdy'], -1)
+    return gx, gy, px, py
+
+
 def _mass_flux(h, uc, vc, topo):
     wet = topo['vit'][:, 0]
+    if 'open_x' in topo:
+        def flux(speed, depth, opened, axis):
+            left, right = _vector_sides(h, axis, 3, wet)
+            eta = _pad(jnp.where(_band(speed, axis) > 0, left, right), axis)
+            return jnp.where(opened[:, 0], (depth + eta) * speed, 0)
+        return (flux(uc, topo['dzph_x'], topo['open_x'], -2),
+                flux(vc, topo['dzph_y'], topo['open_y'], -1))
     east, west, north, south = Poly.vector(h)
     hx = jnp.where(uc > 0, jnp.roll(east, 1, axis=-2), west)
     hy = jnp.where(vc > 0, jnp.roll(north, 1, axis=-1), south)
@@ -66,7 +110,7 @@ def _mass_flux(h, uc, vc, topo):
 
 def barotropic(state, topo, grid, *, nbb, dtb, dtc, am_hor, hmix):
     """Carry both height accumulators and the final pre-update edge speeds."""
-    scalar, vector = exchanges(grid)
+    scalar, vector = exchanges(grid, topo=topo)
     wet = topo['vit'][:, 0]
     if nbb <= 0:
         raise ValueError('nbb must be positive')
@@ -79,9 +123,12 @@ def barotropic(state, topo, grid, *, nbb, dtb, dtc, am_hor, hmix):
         if last:
             fx, fy = Communication.boundary_communication(fx, fy)
         eta = scalar(hp - divergence(fx, fy, topo, grid) * wet * dt, topo['mask'][:, 0])
-        hu, hv = hmix_momentum(u, v, grid, dtc=dtc, am_hor=am_hor, hmix=hmix)
-        gx, gy = gradient(eta, topo, grid)
-        px, py = lmars_pgf(ut, vt, cx, cy, topo, grid)
+        hu, hv = hmix_momentum(u, v, grid, dtc=dtc, am_hor=am_hor, hmix=hmix, topo=topo)
+        if 'open_x' in topo:
+            gx, gy, px, py = external_forces(eta, ut, vt, cx, cy, topo, grid)
+        else:
+            gx, gy = gradient(eta, topo, grid)
+            px, py = lmars_pgf(ut, vt, cx, cy, topo, grid)
         factor = (state['wgp'] - 1.) * GRAVITY
         pgx = factor * gx + state['pax'] + state['pxb'] - eta * state['whx'] - px
         pgy = factor * gy + state['pay'] + state['pyb'] - eta * state['why'] - py
@@ -132,7 +179,7 @@ def _pressure(state, psa, topo, vertical, grid, nbb, physics, lmars2_speed=3.):
 def baroclinic(state, forcing, topo, vertical, grid, *, nbb, dtc, am_hor, hmix, lmars2_speed=3.):
     """Solve both implicit velocity stages and project onto the barotropic means."""
     state = {**state, 'h0bf': state['h0bf'] * (1. / (nbb + 1))}
-    _, vector = exchanges(grid)
+    _, vector = exchanges(grid, topo=topo)
     px, py = _pressure(state, forcing['psa'], topo, vertical, grid, nbb, hmix, lmars2_speed)
     f = grid['a_f'][:, None]
     wet, dz = topo['vit'], vertical['dzp']

@@ -9,34 +9,57 @@ from licom.initial.topography import build_topography
 from licom.kernel import Communication
 from licom.ocean_step import midnight
 from licom.kernel.cube import ext_scalar, ext_vector
-from licom.operators.ocean_remap import initial_transports
+from licom.operators.ocean_remap import initial_transports, vinteg
 
 
 def pad_tiles(field):
     return jnp.pad(field, [(0, 0)] * (field.ndim - 2) + [(3, 3), (3, 3)])
 
 
-def exchanges(grid, px=1, py=1):
+def exchanges(grid, px=1, py=1, *, topo=None, surface=False):
     """Use physical corner tables and the configured face communication backend."""
     common = grid['k2e_coef'], grid['k2e_loc_i'], grid['k2e_loc_j']
     corners = tuple(grid['k2e_' + key + '_corner_' + axis]
                     for key in ('loc', 'coef') for axis in ('x', 'y'))
     inner = jnp.zeros_like(grid['a_sina']).at[:, 3:-3, 3:-3].set(1)
 
-    def scalar(field, mask=None):
-        return ext_scalar(field, *common, px, py, mask=mask, corners=corners)
+    def masks(field):
+        # Monthly forcing is stacked on the same axis as the ocean levels.
+        raw, target = topo['mask'], topo['vit']
+        if field.ndim == 3:
+            return raw[:, 0], target[:, 0] > 0
+        if surface:
+            return raw[:, 0], target[:, :1] > 0
+        return raw, target > 0
+
+    active = topo is not None and 'open_x' in topo
+
+    def scalar(field, mask=None, *, wet_mask=None):
+        if not active:
+            return ext_scalar(field, *common, px, py, mask=mask, corners=corners, wet_mask=wet_mask)
+        raw, wet = masks(field)
+        result = ext_scalar(jnp.where(wet, field, 0), *common, px, py,
+                            corners=corners, wet_mask=raw)
+        return jnp.where(wet, result, 0)
 
     def vector(u, v):
-        return ext_vector(u, v, *common, grid['a_c2l'], grid['a_l2c'],
-                          inner, 1 - inner, px, py, corners=corners)
+        raw = None
+        if active:
+            raw, wet = masks(u)
+            u, v = jnp.where(wet, u, 0), jnp.where(wet, v, 0)
+        u, v = ext_vector(u, v, *common, grid['a_c2l'], grid['a_l2c'],
+                          inner, 1 - inner, px, py, corners=corners, wet_mask=raw)
+        if active:
+            return jnp.where(wet, u, 0), jnp.where(wet, v, 0)
+        return u, v
 
     return scalar, vector
 
 
-def ocean_topography(kmt, vertical, grid):
+def ocean_topography(kmt, vertical, grid, *, wet_boundaries=False):
     scalar, _ = exchanges(grid)
     return build_topography(pad_tiles(kmt), vertical['dzp'], grid['c_dx'], grid['d_dy'],
-                            Communication.update_domain, scalar)
+                            Communication.update_domain, scalar, wet_boundaries=wet_boundaries)
 
 
 def _salinity_anomaly(salinity, wet):
@@ -44,7 +67,7 @@ def _salinity_anomaly(salinity, wet):
     return (salinity - 35.) * 0.001 * wet
 
 
-def initial_state(fields, topo, scalar, vector, *, diagnostics=True):
+def initial_state(fields, topo, scalar, vector, *, diagnostics=True, dzp=None):
     """Cold-start SS is in psu. Restart SS is already (S - 35) / 1000."""
     # Validate keys and static shapes before any exchange, including under jit.
     if fields['TT'].ndim != 4 or fields['SS'].shape != fields['TT'].shape:
@@ -55,8 +78,19 @@ def initial_state(fields, topo, scalar, vector, *, diagnostics=True):
         for key, shape in restart.items():
             if key not in fields or fields[key].shape != shape:
                 raise ValueError(f'restart requires {key} with shape {shape}')
-        u, v = vector(pad_tiles(fields['uo']), pad_tiles(fields['vo']))
-        ub, vb = vector(pad_tiles(fields['ub']), pad_tiles(fields['vb']))
+        u, v = pad_tiles(fields['uo']), pad_tiles(fields['vo'])
+        ub, vb = pad_tiles(fields['ub']), pad_tiles(fields['vb'])
+        if 'open_x' in topo:
+            # Shoaling removes restart levels. Preserve the surviving shear
+            # and the supplied barotropic mean before constructing transports.
+            def project(a, bar):
+                wet = topo['vit']
+                a = jnp.where(wet, a, 0)
+                mean = vinteg(a, dzp, topo['ohbt'], wet)
+                return jnp.where(wet, a + (bar - mean)[:, None], 0)
+            u, v = project(u, ub), project(v, vb)
+        u, v = vector(u, v)
+        ub, vb = vector(ub, vb)
         h0 = scalar(pad_tiles(fields['h0']), topo['mask'][:, 0])
         t, s = scalar(t, topo['mask']), scalar(s, topo['mask'])
     else:
@@ -71,7 +105,8 @@ def initial_state(fields, topo, scalar, vector, *, diagnostics=True):
 
 def initialize(fields, topo, vertical, grid, *, diagnostics=True):
     """Expose all restart intermediates for verification, or just the integration state."""
-    state = initial_state(fields, topo, *exchanges(grid), diagnostics=diagnostics)
+    state = initial_state(fields, topo, *exchanges(grid, topo=topo),
+                          diagnostics=diagnostics, dzp=vertical['dzp'])
     transport = initial_transports(state['ub'], state['vb'], state['h0'], state['u'], state['v'],
                                    grid['a_gct'], grid['a_sina'], vertical['dzp'], topo)
     if diagnostics:
@@ -93,7 +128,7 @@ def rotate_monthly(monthly, topo, a_l2c, scalar, vector):
 
 
 def prepare_forcing(monthly, topo, grid):
-    return rotate_monthly(monthly, topo, grid['a_l2c'], *exchanges(grid))
+    return rotate_monthly(monthly, topo, grid['a_l2c'], *exchanges(grid, topo=topo, surface=True))
 
 
 def daily_forcing(monthly, vit, month, day):

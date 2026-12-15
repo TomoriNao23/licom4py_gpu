@@ -18,12 +18,32 @@ def _limit(x, a, b):
     return jnp.minimum(jnp.maximum(x, jnp.minimum(a, b)), jnp.maximum(a, b))
 
 
-def _horizontal_flux(field, velocity, vit):
+def _horizontal_flux(field, velocity, vit, *, coastal=False):
     """Face flux in i, including both one-sided coastal fallbacks."""
     east, west = Poly.vector_ew(field)
     left = field[..., 2:-3, 3:-2]
     right = field[..., 3:-2, 3:-2]
     u = velocity[..., 3:-2, 3:-2]
+    if coastal:
+        # A fifth-order donor stencil needs two wet neighbours on BOTH
+        # sides of its centre. Check every intervening point, including
+        # the outermost one behind a one-cell island.
+        a, b, c, d, e, f = (vit[..., n:vit.shape[-2]-5+n, 3:-2] > 0 for n in range(6))
+        connected = c & d
+        full = b & connected & e & jnp.where(u < 0, f, a)
+        high = jnp.where(u < 0, west[..., 3:-2, 3:-2], east[..., 2:-3, 3:-2])
+        # With three wet cells, use the minmod slope in the upstream cell.
+        # This preserves a locally linear profile in the grid coordinate.
+        # A two-cell opening or an extremum has zero reconstructed slope.
+        donor = jnp.where(u < 0, right, left)
+        next_cell = jnp.where(u < 0, left, right)
+        behind = jnp.where(u < 0, field[..., 4:-1, 3:-2], field[..., 1:-4, 3:-2])
+        back = jnp.where(jnp.where(u < 0, e, b), donor - behind, 0.)
+        forward = next_cell - donor
+        slope = jnp.where(back * forward > 0,
+                          jnp.sign(forward) * jnp.minimum(abs(back), abs(forward)), 0.)
+        face = _limit(jnp.where(full, high, donor + .5 * slope), left, right)
+        return jnp.pad(jnp.where(connected, u * face, 0), ((0, 0), (0, 0), (3, 2), (3, 2)))
     near_west = (vit[..., 2:-3, 3:-2] > 0.5) & (vit[..., 1:-4, 3:-2] < 0.5)
     near_east = (vit[..., 3:-2, 3:-2] > 0.5) & (vit[..., 4:-1, 3:-2] < 0.5)
     face = jnp.where(u < 0, west[..., 3:-2, 3:-2], east[..., 2:-3, 3:-2])
@@ -31,10 +51,13 @@ def _horizontal_flux(field, velocity, vit):
     return jnp.pad(u * _limit(face, left, right), ((0, 0), (0, 0), (3, 2), (3, 2)))
 
 
-def _vertical_flux(field, ws):
+def _vertical_flux(field, ws, vit=None):
     z = field[..., 3:-2, 3:-2]
     w = ws[:, 1:-1, 3:-2, 3:-2]
     face = jnp.where(w <= 0, z[:, :-1], z[:, 1:])
+    if vit is not None:
+        wet = vit[..., 3:-2, 3:-2] > 0
+        opened = wet[:, :-1] & wet[:, 1:]
     nz = z.shape[1]
     if nz >= 6:
         a, b, c, d, e, f = (z[:, n:nz - 5 + n] for n in range(6))
@@ -42,9 +65,17 @@ def _vertical_flux(field, ws):
         down = k1*a + k2*b + k3*c + k4*d + k5*e
         up = k5*b + k4*c + k3*d + k2*e + k1*f
         # The upward-flow limiter in advection_tracer.F90 uses k,k+1.
-        interior = jnp.where(w[:, 2:-2] <= 0, _limit(down, c, d), _limit(up, d, e))
+        if vit is None:
+            interior = jnp.where(w[:, 2:-2] <= 0, _limit(down, c, d), _limit(up, d, e))
+        else:
+            # Contiguous wet columns. Both directions cross the c/d face.
+            downward = w[:, 2:-2] <= 0
+            full = jnp.where(downward, wet[:, 4:-1], wet[:, 5:])
+            high = _limit(jnp.where(downward, down, up), c, d)
+            interior = jnp.where(full, high, face[:, 2:-2])
         face = jnp.concatenate((face[:, :2], interior, face[:, -2:]), axis=1)
-    return jnp.pad(w * face, ((0, 0), (1, 1), (3, 2), (3, 2)))
+    flux = w * face if vit is None else jnp.where(opened, w * face, 0)
+    return jnp.pad(flux, ((0, 0), (1, 1), (3, 2), (3, 2)))
 
 
 def advection_tracer(field, uu, vv, ws, topo, vertical, grid, *, sync=None):
@@ -54,9 +85,11 @@ def advection_tracer(field, uu, vv, ws, topo, vertical, grid, *, sync=None):
     vit = topo["vit"]
     u = uu * grid["c_dy"][:, None, :ni, :nj]
     v = vv * grid["d_dx"][:, None, :ni, :nj]
-    fx = _horizontal_flux(field, u, vit)
-    fy = _horizontal_flux(*(x.swapaxes(-1, -2) for x in (field, v, vit))).swapaxes(-1, -2)
-    fz = _vertical_flux(field, ws)
+    coastal = 'open_x' in topo
+    fx = _horizontal_flux(field, u, vit, coastal=coastal)
+    fy = _horizontal_flux(*(x.swapaxes(-1, -2) for x in (field, v, vit)),
+                          coastal=coastal).swapaxes(-1, -2)
+    fz = _vertical_flux(field, ws, vit if coastal else None)
     fx, fy = sync(fx, fy)
     core = (..., slice(2, -2), slice(2, -2))
     horizontal = (fx[core] - fx[..., 3:-1, 2:-2] + fy[core] - fy[..., 2:-2, 3:-1])

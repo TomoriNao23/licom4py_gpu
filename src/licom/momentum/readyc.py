@@ -124,7 +124,7 @@ def advection_3d(u, v, uct, vct, uu_cx, uu_cy, vv_cx, vv_cy, ws, topo, vertical,
     return _interior(dlu, 2), _interior(dlv, 2), vort
 
 
-def hmix_momentum(u, v, grid, *, dtc, am_hor, hmix="dkrz"):
+def hmix_momentum(u, v, grid, *, dtc, am_hor, hmix="dkrz", topo=None):
     """Horizontal viscosity on either one layer or the full water column."""
     if hmix not in ("dkrz", "login01"):
         raise ValueError("hmix must be 'dkrz' or 'login01'")
@@ -133,6 +133,14 @@ def hmix_momentum(u, v, grid, *, dtc, am_hor, hmix="dkrz"):
     def viscosity(a):
         fx = jnp.diff(a[..., :, 1:-1], axis=-2) / dx[..., 1:, 1:-1]
         fy = jnp.diff(a[..., 1:-1, :], axis=-1) / dy[..., 1:-1, 1:]
+        if topo is not None and 'open_x' in topo:
+            # Zero lateral diffusive flux at a wall. Do not mix with a
+            # fictitious zero-velocity land cell or a submerged dry step.
+            mx, my = topo['open_x'], topo['open_y']
+            if a.ndim == 3:
+                mx, my = mx[:, 0], my[:, 0]
+            fx = jnp.where(mx[..., 1:, 1:-1], fx, 0)
+            fy = jnp.where(my[..., 1:-1, 1:], fy, 0)
         lap = (jnp.diff(fx, axis=-2) * rx[..., 1:-1, 1:-1]
                + jnp.diff(fy, axis=-1) * ry[..., 1:-1, 1:-1])
         if hmix == "dkrz":
@@ -155,7 +163,7 @@ def get_dl(state, topo, vertical, grid, *, dtc, am_hor, hmix="dkrz", sync=None):
     dlu, dlv, vort = advection_3d(u, v, edges["uct"], edges["vct"], edges["uu_cx"],
                                  edges["uu_cy"], edges["vv_cx"], edges["vv_cy"],
                                  ws, topo, vertical, grid)
-    hu, hv = hmix_momentum(u, v, grid, dtc=dtc, am_hor=am_hor, hmix=hmix)
+    hu, hv = hmix_momentum(u, v, grid, dtc=dtc, am_hor=am_hor, hmix=hmix, topo=topo)
     return dict(**edges, ws=ws, advx=advx, advy=advy, vort=vort, dlu=dlu+hu, dlv=dlv+hv)
 
 
@@ -219,6 +227,13 @@ def readyc(state, forcing, akmt, topo, vertical, grid, *, dtc, am_hor, aidif=0.5
     su, sv = forcing["su"], forcing["sv"]
     dl = get_dl(state, topo, vertical, grid, dtc=dtc, am_hor=am_hor, hmix=hmix, sync=sync)
     dlb = get_dlb(state, dl, su, sv, topo, vertical, grid)
+    if 'open_x' in topo:
+        # Keep the 3-D depth mean and the time-varying external-mode
+        # correction, without applying the initial 2-D viscosity twice.
+        hu, hv = hmix_momentum(state['ub'], state['vb'], grid, dtc=dtc,
+                               am_hor=am_hor, hmix=hmix, topo=topo)
+        dlb['dlub'] -= hu
+        dlb['dlvb'] -= hv
     dlu, dlv = verticalvis(state["u"], state["v"], dl["dlu"], dl["dlv"], su, sv,
                            akmt, topo, vertical, grid, aidif=aidif)
     return {**dl, **dlb, "dlu": dlu, "dlv": dlv, "akmt": akmt,

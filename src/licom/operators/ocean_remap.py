@@ -29,7 +29,18 @@ def _pad(a, axis=None):
     return jnp.pad(a, [(0, 0)] * (a.ndim - 2) + [pad_i, pad_j])
 
 
-def scalar_edges(scal, boundary_x, boundary_y):
+def _wall_pressure(a, b, c, three):
+    """Value half a cell outside a wet run, from consecutive wet cells.
+
+    With three cells use the minmod slope. With two, the single available
+    slope reproduces a linear pressure field. Never read over a land gap.
+    """
+    d1, d2 = a - b, b - c
+    limited = jnp.where(d1 * d2 > 0, jnp.sign(d1) * jnp.minimum(abs(d1), abs(d2)), 0.)
+    return a + .5 * jnp.where(three, limited, d1)
+
+
+def scalar_edges(scal, boundary_x, boundary_y, *, coastal=False):
     """polynomial%scalar, using the 2/4/6-point or one-sided coastal codes."""
     def interpolate(flags, axis):
         if flags.ndim == scal.ndim + 1:
@@ -39,6 +50,16 @@ def scalar_edges(scal, boundary_x, boundary_y):
         l3, l2, l1, r1, r2, r3 = (
             _band(scal, axis, n, square=True) for n in range(-3, 3)
         )
+        if coastal:
+            # Only pressure-like scalars need a value on a closed wall.
+            # With a single wet cell both walls receive its own value.
+            return _pad(jnp.select(
+                [code == 6, code == 4, code == 2, (code == 16) | (code == 14),
+                 code == 12, (code == 26) | (code == 24), code == 22],
+                [(37/60)*(l1+r1) - (2/15)*(l2+r2) + (1/60)*(l3+r3),
+                 (7/12)*(l1+r1) - (1/12)*(l2+r2), .5*(l1+r1),
+                 _wall_pressure(r1, r2, r3, code == 16), r1,
+                 _wall_pressure(l1, l2, l3, code == 26), l1], default=0))
         return _pad(jnp.select(
             [code == n for n in (6, 4, 2, 16, 14, 12, 26, 24, 22)],
             [
@@ -89,66 +110,107 @@ def scalar_sides(scal, vit):
     return (*sides(-2), *sides(-1))
 
 
-def _vector_sides(a, axis, ng):
+def _vector_sides(a, axis, ng, wet=None):
     """One value from each adjacent cell on the staggered interface."""
+    left, right = _band(a, axis, -1), _band(a, axis)
     if ng == 3:
         pos, neg = Poly.vector_ew(a) if axis == -2 else Poly.vector_ns(a)
-        return _band(pos, axis, -1), _band(neg, axis)
-    left, right = _band(a, axis, -1), _band(a, axis)
-    if ng == 1:
-        return left, right
-    if ng == 2:
-        return (
-            (-1/6)*_band(a, axis, -2) + (5/6)*left + (1/3)*right,
-            (1/3)*left + (5/6)*right - (1/6)*_band(a, axis, 1),
-        )
-    raise ValueError("ng must be 1, 2 or 3")
+        lo, hi = _band(pos, axis, -1), _band(neg, axis)
+    elif ng == 2:
+        lo = (-1/6)*_band(a, axis, -2) + (5/6)*left + (1/3)*right
+        hi = (1/3)*left + (5/6)*right - (1/6)*_band(a, axis, 1)
+    elif ng == 1:
+        lo, hi = left, right
+    else:
+        raise ValueError("ng must be 1, 2 or 3")
+    if wet is None:
+        return lo, hi
+    # Both reconstructions must lie within the same uninterrupted wet run.
+    # On a solid face extend the water-side value (zero jump). The normal
+    # transport itself is independently constrained to zero by _edge.
+    ml, mr = _band(wet, axis, -1) > 0, _band(wet, axis) > 0
+    full = ml & mr
+    for k in range(2, ng+1):
+        full = full & (_band(wet, axis, -k) > 0) & (_band(wet, axis, k-1) > 0)
+    wall = jnp.where(ml, left, jnp.where(mr, right, 0))
+    return (jnp.where(full, lo, jnp.where(ml, left, wall)),
+            jnp.where(full, hi, jnp.where(mr, right, wall)))
 
 
-def _edge(a, vit, axis, ng, wind=None):
-    lo, hi = _vector_sides(a, axis, ng)
+def normal_jump(a, wet, axis):
+    """LMARS jump between wet states or a wet state and its reflection."""
+    left, right = _vector_sides(a, axis, 3, wet)
+    ml, mr = _band(wet, axis, -1) > 0, _band(wet, axis) > 0
+    return _pad(jnp.where(ml, left, -right) - jnp.where(mr, right, -left), axis)
+
+
+def limited_jump(a, wet, axis):
+    """Keep the reconstructed jump only if it dissipates the cell jump."""
+    jump = normal_jump(a, wet, axis)
+    delta = jnp.roll(a, 1, axis) - a
+    opened = (wet > 0) & (jnp.roll(wet, 1, axis) > 0)
+    bounded = jnp.sign(delta) * jnp.minimum(abs(delta), abs(jump))
+    return jnp.where(opened, jnp.where(delta * jump > 0, bounded, 0), jump)
+
+
+def _edge(a, vit, axis, ng, wind=None, *, coastal=False, tangent=False):
+    lo, hi = _vector_sides(a, axis, ng, vit if coastal else None)
     value = (lo + hi) * 0.5 if wind is None else jnp.where(_band(wind, axis) > 0, lo, hi)
+    if coastal and tangent:
+        # Tangential extrapolation for the vorticity and kinetic energy terms.
+        return _pad(value, axis)
     return _pad(value * _band(vit, axis, -1) * _band(vit, axis), axis)
 
 
-def to_cgrid(uct, vct, vit, ng=3):
+def to_cgrid(uct, vct, vit, ng=3, *, coastal=False):
     """Normal velocities on the C grid, zero across every dry interface."""
-    return _edge(uct, vit, -2, ng), _edge(vct, vit, -1, ng)
+    return (_edge(uct, vit, -2, ng, coastal=coastal),
+            _edge(vct, vit, -1, ng, coastal=coastal))
 
 
 def to_cgrid_flux(uct, vct, h0, topo, ng=3):
-    """Map depth-weighted transports before scaling by inverse edge depth."""
+    """Wet mode averages normal speed. The reference mode maps transports."""
+    if 'open_x' in topo:
+        # Reconstruct speed, not transport divided by the shallower depth.
+        # _mass_flux applies the common face thickness exactly once.
+        return to_cgrid(uct, vct, topo["vit"][:, 0], 1, coastal=True)
     depth = h0 + topo["dzph"]
     x, y = to_cgrid(depth * uct, depth * vct, topo["vit"][:, 0], ng)
     return x * topo["ohbt_x"], y * topo["ohbt_y"]
 
 
-def to_dgrid(u, v, vit, ng=3, *, uc=None, vc=None):
+def to_dgrid(u, v, vit, ng=3, *, uc=None, vc=None, coastal=False):
     """Tangential velocities, centered or upwind with the supplied C grid."""
     if (uc is None) != (vc is None):
         raise ValueError("both C-grid velocities are required for upwinding")
-    return _edge(u, vit, -1, ng, vc), _edge(v, vit, -2, ng, uc)
+    return (_edge(u, vit, -1, ng, vc, coastal=coastal, tangent=True),
+            _edge(v, vit, -2, ng, uc, coastal=coastal, tangent=True))
 
 
 def get_celerity(h0, topo):
     """LMARS edge speeds using the surface coastal interpolation codes."""
-    hx, hy = scalar_edges(h0, topo["boundary_x"], topo["boundary_y"])
+    hx, hy = scalar_edges(h0, topo["boundary_x"], topo["boundary_y"], coastal='open_x' in topo)
 
-    def speed(h, depth):
+    def speed(h, depth, axis):
+        if 'open_x' in topo:
+            # A wall separates mirror states with the same water depth.
+            # Only the normal pressure solve uses this one-sided celerity.
+            here = topo['dzph']
+            depth = jnp.where(depth > 0, depth, jnp.maximum(here, jnp.roll(here, 1, axis)))
         c2 = GRAVITY * (h + depth)
         return jnp.sqrt(jnp.where(c2 >= 0, c2, 0))
 
-    return speed(hx, topo["dzph_x"]), speed(hy, topo["dzph_y"])
+    return speed(hx, topo["dzph_x"], -2), speed(hy, topo["dzph_y"], -1)
 
 
-def get_vel_vis_by_pres(pres, celerity, vit, ng=3):
+def get_vel_vis_by_pres(pres, celerity, vit, ng=3, *, coastal=False):
     """LMARS pressure correction, including the wet masks on both sides."""
     def correction(axis, speed):
         if speed.ndim == pres.ndim - 1:
             speed = speed[:, None]
         c = _band(speed, axis)
         inverse = jnp.where(c != 0, 1 / jnp.where(c != 0, c, 1), 0)
-        left, right = _vector_sides(pres, axis, ng)
+        left, right = _vector_sides(pres, axis, ng, vit if coastal else None)
         wet = _band(vit, axis, -1) * _band(vit, axis)
         return _pad(wet * 0.5 * inverse * (left - right), axis)
 
@@ -163,12 +225,19 @@ def vector_trans_barotr(ub, vb, h0, a_gct, a_sina, topo, *, sync=None, ng=3, lma
     uc, vc = to_cgrid_flux(uct, vct, h0, topo, ng)
     wet = topo["vit"][:, 0]
     if lmars:
-        # remap.F90 passes h0 to get_vel_vis_by_pres (no additional gravity).
         if celerity is None:
             celerity = get_celerity(h0, topo)
-        dx, dy = get_vel_vis_by_pres(h0, celerity, wet)
+        if 'open_x' in topo:
+            def correct(c, opened, axis):
+                pressure = GRAVITY * limited_jump(h0, wet, axis)
+                return jnp.where(opened[:, 0], .5 * pressure / jnp.where(c > 0, c, 1), 0)
+            dx = correct(celerity[0], topo['open_x'], -2)
+            dy = correct(celerity[1], topo['open_y'], -1)
+        else:
+            # The reference remap.F90 passes h0 without additional gravity.
+            dx, dy = get_vel_vis_by_pres(h0, celerity, wet)
         uc, vc = uc + dx, vc + dy
-    ud, vd = to_dgrid(ub, vb, wet, ng, uc=uc, vc=vc)
+    ud, vd = to_dgrid(ub, vb, wet, ng, uc=uc, vc=vc, coastal='open_x' in topo)
     uc, vc = sync(uc, vc)
     return uct, vct, uc, ud, vd, vc
 
@@ -178,14 +247,14 @@ def vector_trans(u, v, a_gct, a_sina, topo, *, sync=None, ng=3, pres=None, celer
     sync = Communication.boundary_communication if sync is None else sync
     uct, vct = Remap.to_a_grid(u, v, a_gct[:, None], a_sina[:, None])
     vit = topo["vit"]
-    uc, vc = to_cgrid(uct, vct, vit, ng)
+    uc, vc = to_cgrid(uct, vct, vit, 1 if 'open_x' in topo else ng, coastal='open_x' in topo)
     if (pres is None) != (celerity is None):
         raise ValueError("3D LMARS requires both pressure and wave speeds")
     if pres is not None:
-        dx, dy = get_vel_vis_by_pres(pres, celerity, vit)
+        dx, dy = get_vel_vis_by_pres(pres, celerity, vit, coastal='open_x' in topo)
         uc, vc = uc + dx, vc + dy
     uc, vc = sync(uc, vc)
-    ud, vd = to_dgrid(u, v, vit, ng, uc=uc, vc=vc)
+    ud, vd = to_dgrid(u, v, vit, ng, uc=uc, vc=vc, coastal='open_x' in topo)
     return uct, vct, uc, ud, vd, vc
 
 
