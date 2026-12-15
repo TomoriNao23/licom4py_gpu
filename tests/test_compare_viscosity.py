@@ -149,13 +149,34 @@ class ComparisonTests(unittest.TestCase):
 
     def test_coastal_neighbors_cross_cube_seams(self):
         kmt = np.full((6, 5, 5), 10)
-        kmt[2, 1, 0] = 0   # Rotated south edge joins tile zero's east edge.
-        kmt[1, 1, 0] = 3   # Straight south edge joins tile zero's north edge.
+        kmt[2, 0, 1] = 0   # Rotated south edge joins tile zero's east edge.
+        kmt[1, 0, 1] = 3   # Straight south edge joins tile zero's north edge.
         neighbors = compare.coastal_depth(kmt)
-        self.assertEqual(neighbors[0, -1, 3], 0)
-        self.assertEqual(neighbors[0, -1, 1], 10)
-        self.assertEqual(neighbors[0, 1, -1], 3)
-        self.assertEqual(neighbors[2, 1, -1], 10)
+        self.assertEqual(neighbors[0, 3, -1], 0)
+        self.assertEqual(neighbors[0, 1, -1], 10)
+        self.assertEqual(neighbors[0, -1, 1], 3)
+        self.assertEqual(neighbors[2, -1, 1], 10)
+
+    def test_coast_matches_model_at_every_seam(self):
+        import jax
+        from jax.experimental.shard_map import shard_map
+        from jax.sharding import Mesh, PartitionSpec as P
+        from licom.kernel import Communication
+
+        class TestMesh(Communication):
+            pass
+
+        n = 12
+        mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1, 1), ('tile', 'x', 'y'))
+        TestMesh.configure(3, n, n, mesh, 'jax')
+        exchange = jax.jit(shard_map(TestMesh.update_domain, mesh=mesh, in_specs=P(),
+                                     out_specs=P(), check_rep=False))
+        # Give all four edges distinguishable values, including at the vertices.
+        kmt = np.random.default_rng(42).integers(0, 31, (6, n, n), dtype=np.int32)
+        mask = np.asarray(exchange(np.pad(kmt, ((0, 0), (3, 3), (3, 3)))))
+        neighbors = np.minimum.reduce((mask[:, 2:-4, 3:-3], mask[:, 4:-2, 3:-3],
+                                       mask[:, 3:-3, 2:-4], mask[:, 3:-3, 4:-2]))
+        np.testing.assert_array_equal(compare.coastal_depth(kmt), neighbors)
 
     @unittest.skipUnless(Dataset, 'netCDF4 required')
     def test_three_cases_weighting_and_interannual_sampling(self):

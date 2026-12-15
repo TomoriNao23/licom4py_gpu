@@ -105,17 +105,18 @@ def geographic(u, v, matrix):
 
 def coastal_depth(kmt):
     """Minimum KMT of cardinal neighbors, including rotated cubed-sphere seams."""
-    # The 12 E/N links from Topology.generate_edges, without importing JAX.
+    # Topology.generate_edges uses x on the last array axis (E/W), y on
+    # the penultimate one (N/S). NetCDF dimension names alone are ambiguous.
     pad = np.pad(kmt, ((0, 0), (1, 1), (1, 1)), mode='edge')
     if len(kmt) == 6:
         for i in range(6):
             j, k = (i + 1) % 6, (i + 2) % 6
             if i % 2:
-                pad[i, -1, 1:-1], pad[j, 0, 1:-1] = kmt[j, 0, :], kmt[i, -1, :]
-                pad[i, 1:-1, -1], pad[k, 0, 1:-1] = kmt[k, 0, ::-1], kmt[i, ::-1, -1]
-            else:
                 pad[i, 1:-1, -1], pad[j, 1:-1, 0] = kmt[j, :, 0], kmt[i, :, -1]
                 pad[i, -1, 1:-1], pad[k, 1:-1, 0] = kmt[k, ::-1, 0], kmt[i, -1, ::-1]
+            else:
+                pad[i, -1, 1:-1], pad[j, 0, 1:-1] = kmt[j, 0, :], kmt[i, -1, :]
+                pad[i, 1:-1, -1], pad[k, 0, 1:-1] = kmt[k, 0, ::-1], kmt[i, ::-1, -1]
     return np.minimum.reduce((pad[:, :-2, 1:-1], pad[:, 2:, 1:-1],
                               pad[:, 1:-1, :-2], pad[:, 1:-1, 2:]))
 
