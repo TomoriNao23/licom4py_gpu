@@ -150,7 +150,7 @@ def hmix_momentum(u, v, grid, *, dtc, am_hor, hmix="dkrz", topo=None):
     return viscosity(u), viscosity(v)
 
 
-def get_dl(state, topo, vertical, grid, *, dtc, am_hor, hmix="dkrz", sync=None):
+def get_dl(state, topo, vertical, grid, *, dtc, am_hor, hmix="dkrz", sync=None, viscosity=None):
     """Reconstruct velocities before advection and horizontal viscosity."""
     u, v, h0 = state["u"], state["v"], state["h0"]
     edges = initial_transports(state["ub"], state["vb"], h0, u, v, grid["a_gct"],
@@ -164,6 +164,10 @@ def get_dl(state, topo, vertical, grid, *, dtc, am_hor, hmix="dkrz", sync=None):
                                  edges["uu_cy"], edges["vv_cx"], edges["vv_cy"],
                                  ws, topo, vertical, grid)
     hu, hv = hmix_momentum(u, v, grid, dtc=dtc, am_hor=am_hor, hmix=hmix, topo=topo)
+    if viscosity is not None:
+        fx, fy = viscosity(u, v, edges["uct"], edges["vct"], edges["uu_cx"], edges["uu_cy"],
+                           edges["vv_cx"], edges["vv_cy"], grid, kmt=topo["kmt"])
+        dlu, dlv = dlu + fx, dlv + fy
     return dict(**edges, ws=ws, advx=advx, advy=advy, vort=vort, dlu=dlu+hu, dlv=dlv+hv)
 
 
@@ -222,10 +226,11 @@ def verticalvis(u, v, dlu, dlv, su, sv, akmt, topo, vertical, grid, *, aidif=0.5
 
 
 def readyc(state, forcing, akmt, topo, vertical, grid, *, dtc, am_hor, aidif=0.5,
-           hmix="dkrz", sync=None):
+           hmix="dkrz", sync=None, viscosity=None):
     """Return readyc updates for an externally calculated mixing coefficient."""
     su, sv = forcing["su"], forcing["sv"]
-    dl = get_dl(state, topo, vertical, grid, dtc=dtc, am_hor=am_hor, hmix=hmix, sync=sync)
+    dl = get_dl(state, topo, vertical, grid, dtc=dtc, am_hor=am_hor, hmix=hmix, sync=sync,
+                viscosity=viscosity)
     dlb = get_dlb(state, dl, su, sv, topo, vertical, grid)
     if 'open_x' in topo:
         # Keep the 3-D depth mean and the time-varying external-mode
@@ -234,6 +239,13 @@ def readyc(state, forcing, akmt, topo, vertical, grid, *, dtc, am_hor, aidif=0.5
                                am_hor=am_hor, hmix=hmix, topo=topo)
         dlb['dlub'] -= hu
         dlb['dlvb'] -= hv
+    if viscosity is not None:
+        # The depth-integrated 3-D force already contains this 2-D part.
+        # Remove it once before adding the evolving force at every fast stage.
+        fx, fy = viscosity(state["ub"], state["vb"], dl["ub_ct"], dl["vb_ct"], dl["ub_cx"],
+                           dl["ub_cy"], dl["vb_cx"], dl["vb_cy"], grid, kmt=topo["kmt"])
+        dlb["dlub"] -= fx
+        dlb["dlvb"] -= fy
     dlu, dlv = verticalvis(state["u"], state["v"], dl["dlu"], dl["dlv"], su, sv,
                            akmt, topo, vertical, grid, aidif=aidif)
     return {**dl, **dlb, "dlu": dlu, "dlv": dlv, "akmt": akmt,

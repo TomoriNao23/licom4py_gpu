@@ -34,6 +34,8 @@ class DuogridFieldGenerator:
         'k2e_coef', 'k2e_loc_i', 'k2e_loc_j', 'a_c2l', 'a_l2c',
         # Cross-grid metrics (used in A-grid vorticity/div)
         'c_dy', 'd_dx',
+        # Reconstruct the staggered viscosity control volumes on demand.
+        'b_pt', 'a_cosa', 'a_dx', 'a_dy',
         # Initial field generation (lon/lat)
         'a_pt',
     }

@@ -61,7 +61,7 @@ class Duogrid:
 
         # Use the refactored distribution function
         with np.load(npz_path) as data:
-            cls._distribute_fields(data)
+            cls._distribute_fields(data, viscosity=any(namelist.viscosity_rates))
 
         # Initialize the generated mask and depth fields
         # These functions internally call Global2Local.zeros/array maintaining sharding semantics
@@ -80,7 +80,7 @@ class Duogrid:
         return cls
 
     @classmethod
-    def _distribute_fields(cls, data) -> None:
+    def _distribute_fields(cls, data, *, viscosity=False) -> None:
         """
         Distribute the mesh fields that already include Halo regions.
         Note: Unified calling of distribute_pre_padded, which automatically infers
@@ -96,9 +96,6 @@ class Duogrid:
             "a_kik_x",
             "a_kik_y",
             "a_sina",
-            "a_cosa",
-            "a_dx",
-            "a_dy",
             "a_da",
             "rda",
             "rdx",
@@ -132,6 +129,14 @@ class Duogrid:
             "d_dx",
             "d_dy",
         ]
+
+        if viscosity:
+            # Construct staggered areas on complete faces, before sharding.
+            from .viscosity_metrics import viscosity_metrics
+            for name, value in viscosity_metrics(data).items():
+                setattr(cls, name, dist_fixed(np.asarray(value, dtype=Global2Local.dtype)))
+        else:
+            fields_to_load.extend(("a_cosa", "a_dx", "a_dy"))
 
         for name in fields_to_load:
             if name in data:

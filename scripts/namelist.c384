@@ -41,6 +41,8 @@ forcing = inputdata/C384/2025-09-28.frc.C384.tile{tile}.nc
 ts = inputdata/C384/2025-09-28.C384.lev30.TSinitial.tile{tile}.nc
 
 [physics]
+use_div_visc = 0
+use_vort_visc = 0
 isopyc_gm = true
 # Horizontal momentum viscosity in m2/s, SST and SSS restoring in days.
 am_hor = 60000

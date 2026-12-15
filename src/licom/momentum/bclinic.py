@@ -108,7 +108,7 @@ def _mass_flux(h, uc, vc, topo):
             jnp.roll(wet, 1, axis=-1) * wet * (hy + topo['dzph_y']) * vc)
 
 
-def barotropic(state, topo, grid, *, nbb, dtb, dtc, am_hor, hmix):
+def barotropic(state, topo, grid, *, nbb, dtb, dtc, am_hor, hmix, viscosity=None):
     """Carry both height accumulators and the final pre-update edge speeds."""
     scalar, vector = exchanges(grid, topo=topo)
     wet = topo['vit'][:, 0]
@@ -135,6 +135,9 @@ def barotropic(state, topo, grid, *, nbb, dtb, dtc, am_hor, hmix):
         ax, ay = advection_2d(ut, vt, uc, ud, vd, vc, topo, grid)
         rx = hu + wet * (pgx + ax) + grid['a_f'] * vt + state['dlub'] * wet
         ry = hv + wet * (pgy + ay) - grid['a_f'] * ut + state['dlvb'] * wet
+        if viscosity is not None:
+            fx, fy = viscosity(u, v, ut, vt, uc, ud, vd, vc, grid, kmt=topo["kmt"])
+            rx, ry = rx + fx, ry + fy
         u, v = vector(up + dt * rx, vp + dt * ry)
         return u, v, eta, (ut, vt, uc, ud, vd, vc, cx, cy)
 
@@ -176,7 +179,8 @@ def _pressure(state, psa, topo, vertical, grid, nbb, physics, lmars2_speed=3.):
     return -gx + gg * sx - vx, -gy + gg * sy - vy
 
 
-def baroclinic(state, forcing, topo, vertical, grid, *, nbb, dtc, am_hor, hmix, lmars2_speed=3.):
+def baroclinic(state, forcing, topo, vertical, grid, *, nbb, dtc, am_hor, hmix, lmars2_speed=3.,
+               viscosity=None):
     """Solve both implicit velocity stages and project onto the barotropic means."""
     state = {**state, 'h0bf': state['h0bf'] * (1. / (nbb + 1))}
     _, vector = exchanges(grid, topo=topo)
@@ -201,7 +205,8 @@ def baroclinic(state, forcing, topo, vertical, grid, *, nbb, dtc, am_hor, hmix, 
     # Recompute tendencies and surface/bottom stresses at the RK2 midpoint.
     u, v = advance(state, dtc * .5)
     half = {**state, 'u': u, 'v': v}
-    slopes = get_dl(half, topo, vertical, grid, dtc=dtc, am_hor=am_hor, hmix=hmix)
+    slopes = get_dl(half, topo, vertical, grid, dtc=dtc, am_hor=am_hor, hmix=hmix,
+                    viscosity=viscosity)
     su, sv = forcing['su'], forcing['sv']
     du, dv = verticalvis(u, v, slopes['dlu'], slopes['dlv'], su, sv,
                          state['akmt'], topo, vertical, grid)

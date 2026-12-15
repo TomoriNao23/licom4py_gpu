@@ -4,6 +4,10 @@
   Chtholly 2026.8.16
 </span>
 
+#### 2026.12.15 海陆边界与动量黏性
+
+W92和真实海洋均支持在`[physics]`中独立设置`use_div_visc`与`use_vort_visc`，默认均为0。首次在W92启用前需检查网格是否包含B点坐标。见[配置、离散方法与对照试验](md/momentum_viscosity.md)及[C192海陆边界说明](OCEAN_C192.md)。
+
 #### 1.文件结构
 ```mermaid
 %%{init: {"flowchart": {"curve": "linear"}}}%%

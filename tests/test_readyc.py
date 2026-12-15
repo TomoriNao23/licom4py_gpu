@@ -76,6 +76,33 @@ class ReadyCTests(unittest.TestCase):
             np.testing.assert_allclose(diff.sum(axis=1)[:, 1:-1, 1:-1], expected[:, 1:-1, 1:-1],
                                        rtol=TOL, atol=TOL)
 
+    def test_remove_only_initial_external_viscosity(self):
+        # A known acceleration at each level isolates the mode coupling,
+        # independent of the surface stress, advection and ordinary AM_HOR.
+        args = example()
+        state, _, _, topo, vertical, _ = args
+        calls = []
+
+        def force(u, v, ut, vt, uc, ud, vd, vc, grid, *, kmt):
+            calls.append((u, v, ut, vt, uc, ud, vd, vc))
+            values = (jnp.arange(1, u.shape[1]+1)[:, None, None] if u.ndim == 4 else 3.)
+            return values * jnp.ones_like(u), -values * jnp.ones_like(v)
+
+        kw = dict(dtc=120., am_hor=0.125, sync=reverse_edges)
+        ref = readyc(*args, **kw)
+        out = readyc(*args, **kw, viscosity=force)
+        self.assertEqual(len(calls), 2)
+        for actual, keys in zip(calls, (("u", "v", *EDGES[6:]), ("ub", "vb", *EDGES[:6]))):
+            for field, key in zip(actual, keys):
+                np.testing.assert_array_equal(field, state[key] if key in state else ref[key])
+        profile = jnp.arange(1, state["u"].shape[1]+1)[:, None, None]
+        mean = (profile * topo["vit"] * vertical["dzp"][:, None, None]).sum(axis=1) * topo["ohbt"]
+        for name, sign in (("dlu", 1), ("dlv", -1)):
+            np.testing.assert_allclose(out[name] - ref[name], sign * jnp.broadcast_to(profile, out[name].shape),
+                                       atol=TOL, rtol=TOL)
+            np.testing.assert_allclose(out[name+"b"] - ref[name+"b"], sign * (mean - 3.),
+                                       atol=TOL, rtol=TOL)
+
     def test_horizontal_viscosity_modes(self):
         state, _, _, _, _, grid = example()
         u, v = state["u"], state["v"]

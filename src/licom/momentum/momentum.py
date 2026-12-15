@@ -16,7 +16,7 @@ class Momentum:
         self.nbb = namelist.baroclinic_dt // namelist.barotropic_dt
         self.dtb = float(namelist.barotropic_dt)
         self.rk_barotr = namelist.rk_barotr
-        self.state, self.grid = initialize_w92(namelist.case)
+        self.state, self.grid = initialize_w92(namelist.case, viscosity=any(namelist.viscosity_rates))
 
     def print_global_diag(self, time_str):
         fields = (self.state[name] for name in DIAGNOSTIC_FIELDS)

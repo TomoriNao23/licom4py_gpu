@@ -51,8 +51,9 @@ class LoaderMixin:
             section = f.metadata.get("section") if f.metadata is not None else None
             if section is None or f.name in overrides:
                 continue
-            if (section in ("input", "physics") or f.metadata.get("ocean")) and kwargs.get("case") != "ocean":
-                continue
+            if kwargs.get("case") != "ocean" and not f.metadata.get("shared"):
+                if section in ("input", "physics") or f.metadata.get("ocean"):
+                    continue
             if not cls._enabled(f, kwargs):
                 continue
 

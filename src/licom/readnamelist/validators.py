@@ -13,6 +13,21 @@ from datetime import datetime
 from math import isfinite
 
 
+DEFAULT_VISC_R = 1. / 108.
+
+
+def viscosity_rates(use_div_visc, use_vort_visc, div_visc_r, vort_visc_r):
+    """Effective dimensionless coefficients shared by W92 and the forced ocean."""
+    for name, switch in (("use_div_visc", use_div_visc), ("use_vort_visc", use_vort_visc)):
+        if switch not in (0, 1):
+            raise ValueError(f"{name} must be 0 or 1")
+    for name, r in (("div_visc_r", div_visc_r), ("vort_visc_r", vort_visc_r)):
+        if not isfinite(r) or r < 0:
+            raise ValueError(f"{name} must be finite and nonnegative")
+    return (float(div_visc_r) if use_div_visc else 0.,
+            float(vort_visc_r) if use_vort_visc else 0.)
+
+
 def validate_physics(options):
     """Validate only parameters consumed by the selected ocean scheme."""
     for key, value in options.items():
@@ -110,6 +125,11 @@ def validate_namelist_class(cls):
 
     # Add validation method to the class
     def check_namelist(self) -> None:
+        try:
+            viscosity_rates(self.use_div_visc, self.use_vort_visc, self.div_visc_r, self.vort_visc_r)
+        except ValueError as exc:
+            self._require(False, str(exc))
+
         # run_params validations
         self._require(
             self.baroclinic_dt > 0, "baroclinic_dt must be greater than zero."

@@ -69,6 +69,33 @@ class OceanNamelistTests(unittest.TestCase):
         self.assertEqual(longer._total_baroclinic_steps, 4018 * 72)
         self.assertEqual(longer.snapshot_path.name, 'C192_21260101T000000.nc')
 
+    def test_shared_viscosity_controls(self):
+        for source in (W92, C192, C384, C768, ROOT / "scripts/namelist.c192.manual7500_10y"):
+            cfg = Namelist.create(source)
+            self.assertEqual(cfg.viscosity_rates, (0., 0.))
+            self.assertEqual((cfg.div_visc_r, cfg.vort_visc_r), (1/108, 1/108))
+            for div, vort in ((1, 0), (0, 1), (1, 1)):
+                path = self.edited(source, physics=dict(use_div_visc=str(div), use_vort_visc=str(vort),
+                                                        div_visc_r="0.002", vort_visc_r="0.003"))
+                active = Namelist.create(path)
+                self.assertEqual(active.viscosity_rates, (div * .002, vort * .003))
+                if active.case == 'ocean':
+                    options = ocean_options(active)
+                    self.assertEqual((options['use_div_visc'], options['use_vort_visc']), (div, vort))
+                    self.assertEqual(options['am_hor'], cfg.am_hor)
+            old = self.edited(source)
+            old.write_text(''.join(line for line in old.read_text().splitlines(True)
+                                   if not line.startswith(('use_div_visc', 'use_vort_visc'))))
+            self.assertEqual(Namelist.create(old).viscosity_rates, (0., 0.))
+
+    def test_invalid_viscosity_controls(self):
+        for source in (W92, C192):
+            for name, value in (("use_div_visc", "-1"), ("use_vort_visc", "2"),
+                                ("use_div_visc", "0.5"), ("div_visc_r", "-0.04"),
+                                ("div_visc_r", "nan"), ("vort_visc_r", "inf")):
+                with self.subTest(case=source, key=name), self.assertRaises(CONFIG_ERRORS):
+                    Namelist.create(self.edited(source, physics={name: value}))
+
     def test_calendar_month_and_days(self):
         # January 31 + one calendar month clips to leap day, then adds two days.
         cfg = replace(Namelist.create(C192), start_year=2116, start_day=31,

@@ -41,6 +41,8 @@ forcing = inputdata/20250425/C192/2025-04-25.frc.C192.tile{tile}.nc
 restart = ng3/INPUT/{date}.000000.licom_res.tile{tile}.nc
 
 [physics]
+use_div_visc = 0
+use_vort_visc = 0
 isopyc_gm = true
 # Horizontal momentum viscosity in m2/s, SST and SSS restoring in days.
 am_hor = 60000

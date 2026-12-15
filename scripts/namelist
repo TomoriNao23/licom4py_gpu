@@ -5,6 +5,10 @@ tracer_interval = 1
 rk_barotr = 2
 case = w92case2
 
+[physics]
+use_div_visc = 0
+use_vort_visc = 0
+
 [time_params]
 start_year = 2000
 start_month = 1

@@ -143,7 +143,7 @@ def calculate_advection(vb_cx, ub_cy, ub_cx, vb_cy, vb_ct, ub_ct, rdx, rdy, rda,
     return advx, advy
 
 
-def _step_rk_logic(state, grid, *, dt, beta_d, is_laststep, px, py):
+def _step_rk_logic(state, grid, *, dt, beta_d, is_laststep, px, py, viscosity=None):
     """Compute one local W92 stage, leaving history and coupling fields intact."""
     h0, ub, vb = state["h0"], state["ub"], state["vb"]
     dzph_x, dzph_y = grid["dzph_x"], grid["dzph_y"]
@@ -169,6 +169,9 @@ def _step_rk_logic(state, grid, *, dt, beta_d, is_laststep, px, py):
     pgf_u, pgf_v = calculate_pgf(
         h0_tem, rdx, rdy, state["wgp"], state["pax"], state["pxb"], state["whx"],
         state["pay"], state["pyb"], state["why"])
+    if viscosity is not None:
+        fx, fy = viscosity(ub, vb, ub_ct, vb_ct, ub_cx, ub_cy, vb_cx, vb_cy, grid)
+        vis_x, vis_y = vis_x + fx, vis_y + fy
     new_ub = state["ubp"] + (pgf_u + advx + grid["a_f"] * vb_ct + vis_x) * dt
     new_vb = state["vbp"] + (pgf_v + advy - grid["a_f"] * ub_ct + vis_y) * dt
     new_ub, new_vb = ext_vector(

@@ -19,7 +19,8 @@ from licom.initial.ocean_driver import (
 )
 from licom.initial.ocean_files import OceanFiles
 from licom.readnamelist.namelist_data import physics_keys
-from licom.readnamelist.validators import validate_physics
+from licom.readnamelist.validators import DEFAULT_VISC_R, validate_physics, viscosity_rates
+from licom.operators.viscosity import bind_viscosity
 from licom.momentum.readyc import readyc
 from licom.momentum.bclinic import baroclinic, barotropic
 
@@ -128,7 +129,8 @@ class OceanModel:
                  resolution=192, dtc=None, dtb=None, am_hor=None, restoring_days=10.,
                  restart_path=None, files=None, start_time=datetime(2115, 1, 1),
                  lmars2_speed=3., iso_ldd97=True, iso_bf=True, ahisop=1000.,
-                 gm_bf_scale=2000., gm_constant=500., halo_backend='jax', wet_boundaries=False):
+                 gm_bf_scale=2000., gm_constant=500., halo_backend='jax', wet_boundaries=False,
+                 use_div_visc=0, use_vort_visc=0, div_visc_r=DEFAULT_VISC_R, vort_visc_r=DEFAULT_VISC_R):
         defaults = ocean_defaults(resolution, hot)
         self.resolution = resolution
         dtc = defaults['baroclinic_dt'] if dtc is None else dtc
@@ -138,7 +140,10 @@ class OceanModel:
                 and int(dtc) == dtc and int(dtb) == dtb):
             raise ValueError('require whole seconds, IDTB dividing IDTC, and IDTC dividing 7200 s')
         self.gm = defaults['isopyc_gm'] if gm is None else gm
+        rates = viscosity_rates(use_div_visc, use_vort_visc, div_visc_r, vort_visc_r)
         parameters = dict(wet_boundaries=wet_boundaries, am_hor=am_hor,
+                          use_div_visc=use_div_visc, use_vort_visc=use_vort_visc,
+                          div_visc_r=div_visc_r, vort_visc_r=vort_visc_r,
                           restoring_days=restoring_days, lmars2_speed=lmars2_speed,
                           iso_ldd97=iso_ldd97, iso_bf=iso_bf, ahisop=ahisop,
                           gm_bf_scale=gm_bf_scale, gm_constant=gm_constant)
@@ -162,6 +167,10 @@ class OceanModel:
             self.grid = dict(f)
         if self.grid['a_pt'].shape != (6, resolution+6, resolution+6, 2):
             raise ValueError('grid dimensions disagree with the requested face size')
+        viscosity = bind_viscosity(self.dtc, rates)
+        if viscosity is not None:
+            from licom.duogrid.viscosity_metrics import viscosity_metrics
+            self.grid.update(viscosity_metrics(self.grid))
         self.time = self.start_time = start_time
         self.step = 0
         self.hot = hot
@@ -178,7 +187,7 @@ class OceanModel:
         self._daily = mapped(daily_forcing, mesh)
         self._rt = mapped(density_step, mesh)
         self._mix = mapped(mixing_step, mesh)
-        physics = dict(dtc=float(self.dtc), am_hor=self.am_hor, hmix='login01')
+        physics = dict(dtc=float(self.dtc), am_hor=self.am_hor, hmix='login01', viscosity=viscosity)
         self._rc = mapped(partial(readyc, **physics), mesh)
         self._bt = mapped(partial(barotropic, dtb=float(self.dtb), nbb=self.nbb, **physics), mesh)
         self._bc = mapped(partial(baroclinic, nbb=self.nbb, lmars2_speed=lmars2_speed, **physics), mesh)

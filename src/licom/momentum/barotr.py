@@ -22,7 +22,7 @@ import jax
 from .barotr_pure import _step_rk_logic
 
 
-def _barotr_rk(state, grid, nbb, dtb, px, py, *, order):
+def _barotr_rk(state, grid, nbb, dtb, px, py, *, order, viscosity=None):
     """Advance W92. The static stage loop is unrolled while tracing."""
     beta_d = 0.0 if order == 2 else 1.0
 
@@ -32,15 +32,15 @@ def _barotr_rk(state, grid, nbb, dtb, px, py, *, order):
             last = divisor == 1
             current = _step_rk_logic(
                 current, grid, dt=dtb if last else dtb / divisor,
-                beta_d=beta_d, is_laststep=last, px=px, py=py)
+                beta_d=beta_d, is_laststep=last, px=px, py=py, viscosity=viscosity)
         return dict(current, h0p=current["h0"], ubp=current["ub"], vbp=current["vb"])
 
     return jax.lax.fori_loop(0, nbb, advance, state)
 
 
-def _barotr_rk2_core(state, grid, nbb, dtb, px, py):
-    return _barotr_rk(state, grid, nbb, dtb, px, py, order=2)
+def _barotr_rk2_core(state, grid, nbb, dtb, px, py, *, viscosity=None):
+    return _barotr_rk(state, grid, nbb, dtb, px, py, order=2, viscosity=viscosity)
 
 
-def _barotr_rk3_core(state, grid, nbb, dtb, px, py):
-    return _barotr_rk(state, grid, nbb, dtb, px, py, order=3)
+def _barotr_rk3_core(state, grid, nbb, dtb, px, py, *, viscosity=None):
+    return _barotr_rk(state, grid, nbb, dtb, px, py, order=3, viscosity=viscosity)

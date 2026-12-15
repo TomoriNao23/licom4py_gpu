@@ -22,7 +22,7 @@ from typing import Optional, Tuple
 from .loader import LoaderMixin
 from .post_init import namelist_post_init
 from .time_data import TimeConfig
-from .validators import validate_namelist_class
+from .validators import DEFAULT_VISC_R, validate_namelist_class, viscosity_rates
 
 
 @validate_namelist_class
@@ -102,6 +102,10 @@ class Namelist(TimeConfig, LoaderMixin):
 
     # [physics] order also establishes which controls are active while parsing.
     wet_boundaries: bool = field(default=False, metadata={"section": "physics"})
+    use_div_visc: int = field(default=0, metadata={"section": "physics", "shared": True})
+    use_vort_visc: int = field(default=0, metadata={"section": "physics", "shared": True})
+    div_visc_r: float = field(default=DEFAULT_VISC_R, metadata={"section": "physics", "shared": True})
+    vort_visc_r: float = field(default=DEFAULT_VISC_R, metadata={"section": "physics", "shared": True})
     am_hor: float = field(default=60000., metadata={"section": "physics"})
     restoring_days: float = field(default=10., metadata={"section": "physics"})
     lmars2_speed: float = field(default=3., metadata={"section": "physics"})
@@ -113,6 +117,10 @@ class Namelist(TimeConfig, LoaderMixin):
         "section": "physics", "when": {"isopyc_gm": True, "iso_bf": True}})
     gm_constant: float = field(default=500., metadata={
         "section": "physics", "when": {"isopyc_gm": True, "iso_bf": False}})
+
+    @property
+    def viscosity_rates(self):
+        return viscosity_rates(self.use_div_visc, self.use_vort_visc, self.div_visc_r, self.vort_visc_r)
 
     @property
     def ocean_mode(self):

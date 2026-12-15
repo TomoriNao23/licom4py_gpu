@@ -22,7 +22,7 @@ from licom.datatype.momentum_data import barotropic_state
 from licom.duogrid import Dg
 
 
-def initialize_w92(test_case="w92case2"):
+def initialize_w92(test_case="w92case2", *, viscosity=False):
     """Build the named state and read-only grid used by each W92 substep."""
     if test_case == "w92case2":
         lon = Dg.a_pt[..., 0]
@@ -65,4 +65,7 @@ def initialize_w92(test_case="w92case2"):
         "loc_j_local", "a_c2l", "a_l2c", "inner", "outer", "a_gct", "a_sina",
         "rda", "c_dy", "d_dx", "dzph",
     )}
+    if viscosity:
+        for name in ("a_cosa", "a_dx", "a_dy", "b_dx", "b_dy", "rdc", "rdd"):
+            grid[name] = getattr(Dg, name)
     return state, grid

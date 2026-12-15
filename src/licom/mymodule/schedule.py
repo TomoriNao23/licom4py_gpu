@@ -38,6 +38,7 @@ from jax.sharding import NamedSharding, PartitionSpec
 from licom.kernel import GPU_Mesh, make_spmd_jit
 from licom.mymodule.diag import DIAGNOSTIC_FIELDS
 from licom.mymodule.output import OutputPlan
+from licom.operators.viscosity import bind_viscosity
 from licom.mymodule.pipeline import SnapshotPipeline
 from licom.readnamelist import Namelist, Timer
 
@@ -46,7 +47,7 @@ if TYPE_CHECKING:
     from licom.momentum import Momentum
 
 
-def _make_schedule_core(rk_type_barotr):
+def _make_schedule_core(rk_type_barotr, viscosity=None):
     """Bind the W92 RK scheme and mesh once, before tracing the integrator."""
     from licom.momentum.barotr import _barotr_rk2_core, _barotr_rk3_core
 
@@ -55,7 +56,7 @@ def _make_schedule_core(rk_type_barotr):
 
     def schedule_core(state, grid, chunk_size, nbb, dtb):
         def advance(_, carry):
-            return rk_core(carry, grid, nbb, dtb, px, py)
+            return rk_core(carry, grid, nbb, dtb, px, py, viscosity=viscosity)
 
         if chunk_size == 1:
             return advance(0, state)
@@ -164,7 +165,9 @@ class Schedule:
         self._plan = OutputPlan(namelist, momentum.state)
         self.current_time = Timer(namelist._start_datetime, namelist.barotropic_dt)
         self.total_baroclinic_steps = namelist._total_baroclinic_steps
-        core = _make_schedule_core(momentum.rk_barotr)
+        # Dispatch blocks vary with output times. Keep the physical dtc fixed.
+        viscosity = bind_viscosity(namelist.baroclinic_dt, namelist.viscosity_rates)
+        core = _make_schedule_core(momentum.rk_barotr, viscosity)
 
         @lru_cache(maxsize=3)
         def for_layout(block, common_count, has_tail):

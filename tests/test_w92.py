@@ -48,13 +48,39 @@ class W92Tests(unittest.TestCase):
                     if key not in {"h0", "ub", "vb"}:
                         np.testing.assert_array_equal(out[key], value)
 
+    def test_both_rk_schemes_apply_viscosity_at_every_stage(self):
+        one = jnp.ones((1, 13, 13))
+        zero = jnp.zeros_like(one)
+        eye = jnp.broadcast_to(jnp.eye(2), one.shape + (2, 2))
+        state = dict.fromkeys(("ub", "vb", "ubp", "vbp", "h0", "h0p", "wgp", "pax", "pxb",
+                               "pay", "pyb", "whx", "why"), zero)
+        grid = dict(a_gct=eye, d_dx=one, a_sina=one, a_c2l=eye, rdx=one, rdy=one,
+                    dzph_y=one, inner=one, c_dy=one, loc_i_local=zero, loc_j_local=zero,
+                    a_f=zero, dzph=one, k2e_coef=zero, outer=zero, a_l2c=eye, dzph_x=one, rda=one)
+
+        def force(u, v, *args):
+            calls.append(float(u[0, 6, 6]))
+            return 2 * one, -one
+
+        for core, expected in ((barotr._barotr_rk2_core, [0., 3.]),
+                               (barotr._barotr_rk3_core, [0., 2., 3.])):
+            calls = []
+            with jax.disable_jit(), patch.object(barotr_pure, "ext_scalar", lambda h, *a: h), \
+                    patch.object(barotr_pure, "ext_vector", lambda u, v, *a: (u, v)), \
+                    patch.object(Communication, "boundary_communication", lambda u, v: (u, v)):
+                result = core(state, grid, 1, 3., 1, 1, viscosity=force)
+            np.testing.assert_allclose(calls, expected)
+            self.assertAlmostEqual(float(result["ub"][0, 6, 6]), 6.)
+            self.assertAlmostEqual(float(result["vb"][0, 6, 6]), -3.)
+
     def test_rk_stage_inputs_and_final_fields(self):
         fixed = dict(wgp=23, pxb=18, pay=20, extra=91, whx=19, pax=17, why=22, pyb=21)
         state = dict(vbp=6, advx=7, ub=3, h0p=2, **fixed, ubp=5, h0=1, vb=4)
         grid = dict(rdy=35, a_f=36, rdx=34)
         calls = []
 
-        def stage(state, grid, *, dt, beta_d, is_laststep, px, py):
+        def stage(state, grid, *, dt, beta_d, is_laststep, px, py, viscosity):
+            self.assertIsNone(viscosity)
             self.assertEqual(grid, dict(rdx=34, rdy=35, a_f=36))
             self.assertEqual((px, py), (2, 3))
             self.assertEqual({name: state[name] for name in fixed}, fixed)
