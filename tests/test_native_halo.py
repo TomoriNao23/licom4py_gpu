@@ -18,6 +18,23 @@ from licom.kernel.communication import Communication
 
 
 class NativeGatherOrderTests(unittest.TestCase):
+    def test_split_face_neighbor_plans(self):
+        from licom.kernel import native_halo
+        for width in (2, 3):
+            shape = (6, width, width)
+            for axis in (1, 2):
+                counts = native_halo._inner_counts(shape, axis)
+                np.testing.assert_array_equal(counts, counts.T)
+                self.assertEqual(int(counts.sum()), 12 * width * (width - 1))
+                for src in range(np.prod(shape)):
+                    start = np.unravel_index(src, shape)
+                    for dst in np.flatnonzero(counts[src]):
+                        end = np.unravel_index(dst, shape)
+                        delta = np.abs(np.subtract(start, end))
+                        np.testing.assert_array_equal(delta, np.eye(3, dtype=int)[axis])
+        with patch.object(native_halo, '_active', None), self.assertRaises(RuntimeError):
+            native_halo.install_inner(None)
+
     def test_virtual_faces_and_quadrants(self):
         # Encode every source rank, lane, face and along-edge position.
         packets = jnp.arange(4 * 2 * 6 * 3).reshape(4, 2, 6, 1, 3)

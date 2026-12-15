@@ -1,7 +1,8 @@
+// 2026-12-15: count remote submissions for each plan, including intra-face x/y strips.
 // 2026-12-14: use the same neighbor plan and byte offsets for NCCL and RCCL.
 // Collective rank is the position in the model mesh, independent of device ordinal.
-#ifdef LICOM_USE_RCCL
 #include <atomic>
+#ifdef LICOM_USE_RCCL
 #include <hip/hip_runtime_api.h>
 #if __has_include(<rccl/rccl.h>)
 #include <rccl/rccl.h>
@@ -54,10 +55,10 @@ const char* stream_device(NeighborStream stream, const void* buffer, int* device
   return nullptr;
 }
 
-// One successful nonempty remote group per local rank and plan. These count
-// submissions, not completions. Read after blocking on the model outputs.
-std::atomic<uint64_t> rccl_calls[2]{{0}, {0}};
+constexpr int kNeighborPlanCount = 2;
 #else
+// 0/1 carry halo and boundary packets. 2/3 carry same-face x/y strips.
+constexpr int kNeighborPlanCount = 4;
 using NeighborStream = cudaStream_t;
 constexpr auto device_count = cudaGetDeviceCount;
 constexpr auto current_device = cudaGetDevice;
@@ -91,7 +92,10 @@ struct NeighborPlan {
 
 // Mutable only during setup and collective shutdown, outside JAX execution.
 std::vector<int> mesh_rank_for_device;
-std::vector<std::array<std::optional<NeighborPlan>, 2>> neighbor_plans;
+std::vector<std::array<std::optional<NeighborPlan>, kNeighborPlanCount>> neighbor_plans;
+// One successful nonempty remote group per local rank and plan. Read after
+// blocking on model outputs. Local copies and zero padding are excluded.
+std::atomic<uint64_t> neighbor_calls[kNeighborPlanCount]{};
 
 const char* nccl_error(ncclResult_t result) {
   return result == ncclSuccess ? nullptr : ncclGetErrorString(result);
@@ -107,9 +111,12 @@ void abort_communicators(std::vector<ncclComm_t>& handles) {
 
 #ifdef LICOM_USE_RCCL
 extern "C" uint64_t licom_rccl_calls(int plan) {
-  return plan == 0 || plan == 1 ? rccl_calls[plan].load(std::memory_order_relaxed) : 0;
-}
+#else
+extern "C" uint64_t licom_nccl_calls(int plan) {
 #endif
+  if (plan < 0 || plan >= kNeighborPlanCount) return 0;
+  return neighbor_calls[plan].load(std::memory_order_relaxed);
+}
 
 extern "C" const char* licom_nccl_id(void* buffer) {
   static_assert(sizeof(ncclUniqueId) == 128, "Check Python bootstrap buffer size");
@@ -164,9 +171,7 @@ extern "C" const char* licom_nccl_init(const void* uid, int peers, int nlocal,
   for (int i = 0; i < nlocal; ++i) mesh_rank_for_device[ordinals[i]] = ranks[i];
   communicators.swap(handles);
   world_size = peers;
-#ifdef LICOM_USE_RCCL
-  for (auto& calls : rccl_calls) calls.store(0, std::memory_order_relaxed);
-#endif
+  for (auto& calls : neighbor_calls) calls.store(0, std::memory_order_relaxed);
   return nullptr;
 }
 
@@ -193,7 +198,7 @@ extern "C" const char* licom_exchange(cudaStream_t stream, const void* src,
 // All counts and offsets are horizontal points; scalar and batched fields share a plan.
 extern "C" const char* licom_nccl_neighbor_plan(int plan_id, int rank, int peers,
                                                const int64_t* send, const int64_t* recv) {
-  if (plan_id < 0 || plan_id > 1 || peers != world_size || rank < 0 ||
+  if (plan_id < 0 || plan_id >= kNeighborPlanCount || peers != world_size || rank < 0 ||
       rank >= peers || !send || !recv) {
     return "Invalid NCCL neighbor plan arguments";
   }
@@ -230,7 +235,7 @@ extern "C" const char* licom_neighbor_exchange(NeighborStream stream, const void
   int device;
   if (auto err = stream_device(stream, src ? src : dst, &device)) return err;
   if (device < 0 || device >= static_cast<int>(neighbor_plans.size()) ||
-      plan_id < 0 || plan_id > 1 || !neighbor_plans[device][plan_id]) {
+      plan_id < 0 || plan_id >= kNeighborPlanCount || !neighbor_plans[device][plan_id]) {
     return "No NCCL neighbor plan for this XLA stream";
   }
   const auto& plan = *neighbor_plans[device][plan_id];
@@ -277,11 +282,9 @@ extern "C" const char* licom_neighbor_exchange(NeighborStream stream, const void
     }
   }
   ncclResult_t end = ncclGroupEnd();
-#ifdef LICOM_USE_RCCL
   if (status == ncclSuccess && end == ncclSuccess) {
-    rccl_calls[plan_id].fetch_add(1, std::memory_order_relaxed);
+    neighbor_calls[plan_id].fetch_add(1, std::memory_order_relaxed);
   }
-#endif
   return nccl_error(status != ncclSuccess ? status : end);
 }
 

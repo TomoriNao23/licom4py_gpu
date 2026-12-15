@@ -139,6 +139,66 @@ class NeighborTransport:
         self.boundary = NeighborPackets(target, 1, plans[1])
 
 
+def _inner_counts(shape, axis):
+    """Same-face strips. Each peer receives one complete strip per call."""
+    ranks = np.arange(np.prod(shape)).reshape(shape)
+    ids = np.moveaxis(ranks, axis, -1)
+    counts = np.zeros((ranks.size, ranks.size), np.int64)
+    counts[ids[..., :-1], ids[..., 1:]] = 1
+    counts[ids[..., 1:], ids[..., :-1]] = 1
+    return counts
+
+
+def install_inner(mesh):
+    """Opt into additional NCCL strip exchanges on a split-face mesh."""
+    transport = _active
+    if (transport is None or transport.layout[:2] != ("nccl", tuple(mesh.devices.flat))
+            or not isinstance(transport, NeighborTransport)):
+        raise RuntimeError("The split-face transport needs an active NCCL neighbor mesh")
+    local = [(rank, device) for rank, device in enumerate(mesh.devices.flat)
+             if device.process_index == jax.process_index()]
+    # 2026-12-15. Plan 2 relays the remapped corners and vector strips along
+    # x, plan 3 along y. The FFI calculates bytes from the full trailing shape.
+    shape = tuple(mesh.shape[k] for k in ('tile','x','y'))
+    pointer = ct.POINTER(ct.c_int64)
+    register = _function(transport.lib, "licom_nccl_neighbor_plan", ct.c_int,
+                         ct.c_int, ct.c_int, pointer, pointer)
+    for axis in (1, 2):
+        if shape[axis] == 1:
+            continue
+        table = _inner_counts(shape, axis)
+        for rank, _ in local:
+            row = table[rank].ctypes.data_as(pointer)
+            _check(register(axis+1, rank, mesh.size, row, row))
+
+
+def inner_strips(field, mesh_axis, axis, halo, position, size):
+    """Plan buffers are ordered by adjacent mesh rank. Never cross a cube vertex."""
+    h, length = halo, field.shape[axis]
+    cut = lambda start: jax.lax.slice_in_dim(field, start, start+h, axis=axis)
+    low, high = cut(h), cut(length-2*h)
+    first = jnp.where(position == 0, high, low)
+    packet = first[None] if size == 2 else jnp.stack((first, high))
+    plan = 2 if mesh_axis == 'x' else 3
+    receive = _exchange('licom_nccl_neighbors', jax.ShapeDtypeStruct(packet.shape,packet.dtype),
+                        packet, plan=np.int64(plan))
+    left = jnp.where(position == 0, cut(0), receive[0])
+    right_strip = receive[0] if size == 2 else receive[(position>0).astype(jnp.int32)]
+    right = jnp.where(position == size-1, cut(length-h), right_strip)
+    body = jax.lax.slice_in_dim(field, h, length-h, axis=axis)
+    return jnp.concatenate((left,body,right),axis=axis)
+
+
+def nccl_calls():
+    """Observe successful, non-local native communications after device sync."""
+    if _active is None or _active.layout[0] != "nccl":
+        raise RuntimeError("No active NCCL communicator")
+    calls = _active.lib.licom_nccl_calls
+    calls.argtypes = [ct.c_int]
+    calls.restype = ct.c_uint64
+    return {name: calls(i) for i,name in enumerate(('halo','boundary','inner_x','inner_y'))}
+
+
 def configure(name, mesh, plans=None):
     """Create the communicator once, before tracing any model kernel."""
     global _active

@@ -1,0 +1,6 @@
+/init-*/
+/run-*/
+/cache/
+*.log
+*.csv
+/drivers-*.txt
