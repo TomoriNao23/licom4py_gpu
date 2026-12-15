@@ -1,0 +1,57 @@
+# make run NAMELIST=scripts/namelist.c192.old60000_10y
+[run_params]
+case = ocean
+barotropic_dt = 60
+baroclinic_dt = 1200
+hot = true
+mode = resident
+report_every = 72
+
+[time_params]
+start_year = 2115
+start_month = 1
+start_day = 1
+integration_years = 10
+
+[grid]
+nx = 192
+ny = 192
+npz = 30
+halo = 3
+
+[gpu_mesh]
+halo_backend = jax
+node = 1
+process = 1
+pdev = 2
+px = 1
+py = 1
+
+[output]
+snapshot = ../output/C192_old60000_{end}.nc
+
+[input]
+# Relative input paths are resolved under root. Tile numbers are 1 to 6.
+root = /work/mh0033/m301344/licom4_c192
+metrics = duogrid_ocean_full_C192.npz
+vertical = inputdata/vertical_grd.nc
+grid = inputdata/grid_spec_250521/C192/grid_test_C192/20000101.grid_spec.tile{tile}.nc
+kmt = inputdata/C192/smooth/2025-07-02.kmt_C192.lev30.tile{tile}.nc
+forcing = inputdata/20250425/C192/2025-04-25.frc.C192.tile{tile}.nc
+restart = ng3/INPUT/{date}.000000.licom_res.tile{tile}.nc
+
+[physics]
+use_div_visc = 0
+use_vort_visc = 0
+isopyc_gm = true
+# Horizontal momentum viscosity in m2/s, SST and SSS restoring in days.
+wet_boundaries = false
+am_hor = 60000
+restoring_days = 10
+# Baroclinic LMARS2 speed in m/s.
+lmars2_speed = 3
+# Isopycnal diffusivity and BF thickness diffusion scale in m2/s.
+iso_ldd97 = true
+iso_bf = true
+ahisop = 1000
+gm_bf_scale = 2000
