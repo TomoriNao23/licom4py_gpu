@@ -154,7 +154,7 @@ def barotropic(state, topo, grid, *, nbb, dtb, dtc, am_hor, hmix, viscosity=None
     return {**dict(zip(keys, fields)), **dict(zip(names, edges)), 'isb': state['isb'] + nbb}
 
 
-def _pressure(state, psa, topo, vertical, grid, nbb, physics, lmars2_speed=3.):
+def _pressure(state, psa, topo, vertical, grid, nbb, physics, lmars2_speed=3., *, historical=False):
     # Accumulate hydrostatic pressure from the surface to each layer centre.
     wet, gg = topo['vit'], state['gg']
     eta = .5 * state['h0bf'] + .5 * state['h0bl']
@@ -166,9 +166,13 @@ def _pressure(state, psa, topo, vertical, grid, nbb, physics, lmars2_speed=3.):
         return bottom, .5 * (p + bottom)
 
     _, mid = jax.lax.scan(step, top, (gg.swapaxes(0, 1), vertical['dzp'], wet.swapaxes(0, 1)))
-    gx, gy = gradient(mid.swapaxes(0, 1), topo, grid)
+    if historical:
+        from .historical import depth_gradient as grad3d
+    else:
+        grad3d = gradient
+    gx, gy = grad3d(mid.swapaxes(0, 1), topo, grid)
     slope = (1 + topo['ohbt'][:, None] * vertical['zkt'][:, None, None]) * eta[:, None] * wet
-    sx, sy = gradient(slope, topo, grid)
+    sx, sy = grad3d(slope, topo, grid)
     if physics == 'login01':
         cx = cy = lmars2_speed
     elif physics == 'dkrz':
@@ -180,11 +184,12 @@ def _pressure(state, psa, topo, vertical, grid, nbb, physics, lmars2_speed=3.):
 
 
 def baroclinic(state, forcing, topo, vertical, grid, *, nbb, dtc, am_hor, hmix, lmars2_speed=3.,
-               viscosity=None):
+               viscosity=None, historical=False):
     """Solve both implicit velocity stages and project onto the barotropic means."""
     state = {**state, 'h0bf': state['h0bf'] * (1. / (nbb + 1))}
     _, vector = exchanges(grid, topo=topo)
-    px, py = _pressure(state, forcing['psa'], topo, vertical, grid, nbb, hmix, lmars2_speed)
+    px, py = _pressure(state, forcing['psa'], topo, vertical, grid, nbb, hmix, lmars2_speed,
+                       historical=historical)
     f = grid['a_f'][:, None]
     wet, dz = topo['vit'], vertical['dzp']
 
@@ -206,7 +211,7 @@ def baroclinic(state, forcing, topo, vertical, grid, *, nbb, dtc, am_hor, hmix, 
     u, v = advance(state, dtc * .5)
     half = {**state, 'u': u, 'v': v}
     slopes = get_dl(half, topo, vertical, grid, dtc=dtc, am_hor=am_hor, hmix=hmix,
-                    viscosity=viscosity)
+                    viscosity=viscosity, historical_start=False if historical else None)
     su, sv = forcing['su'], forcing['sv']
     du, dv = verticalvis(u, v, slopes['dlu'], slopes['dlv'], su, sv,
                          state['akmt'], topo, vertical, grid)
@@ -215,7 +220,11 @@ def baroclinic(state, forcing, topo, vertical, grid, *, nbb, dtc, am_hor, hmix, 
     half.update(dlu=du, dlv=dv, sbcx=sx, sbcy=sy, bbcx=bx, bbcy=by)
     u, v = advance(half, dtc)
     # Project onto the edge speeds from the midpoint tendencies.
-    ut, vt, uc, ud, vd, vc = projected_transports(
+    if historical:
+        from .historical import project
+    else:
+        project = projected_transports
+    ut, vt, uc, ud, vd, vc = project(
         u, v, grid['a_gct'], grid['a_sina'], slopes['ub_cx'], slopes['vb_cy'], dz, topo)
     h0f = state['h0f'] * (1. / (nbb + 1))
     return dict(u=u, v=v, up=u, vp=v, uct=ut, vct=vt, utf=uc, vtf=vc, ws=slopes['ws'],

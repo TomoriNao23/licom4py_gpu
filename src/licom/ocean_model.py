@@ -116,7 +116,7 @@ def run_ocean(cfg, *, dry_run=False):
 
 
 class OceanModel:
-    """Offline RK2 ocean with IDTC=IDTS and a 7200 s outer step.
+    """Offline ocean with selectable RK3 historical external mode with IDTC=IDTS and a 7200 s outer step.
 
     The known, finite login01 reference uses AM_HOR=60000 and a 3 m/s
     baroclinic LMARS speed. The newer DKRZ formula is available separately
@@ -130,6 +130,7 @@ class OceanModel:
                  restart_path=None, files=None, start_time=datetime(2115, 1, 1),
                  lmars2_speed=3., iso_ldd97=True, iso_bf=True, ahisop=1000.,
                  gm_bf_scale=2000., gm_constant=500., halo_backend='jax', wet_boundaries=False,
+                 full_rollback=False,
                  use_div_visc=0, use_vort_visc=0, div_visc_r=DEFAULT_VISC_R, vort_visc_r=DEFAULT_VISC_R):
         defaults = ocean_defaults(resolution, hot)
         self.resolution = resolution
@@ -141,7 +142,7 @@ class OceanModel:
             raise ValueError('require whole seconds, IDTB dividing IDTC, and IDTC dividing 7200 s')
         self.gm = defaults['isopyc_gm'] if gm is None else gm
         rates = viscosity_rates(use_div_visc, use_vort_visc, div_visc_r, vort_visc_r)
-        parameters = dict(wet_boundaries=wet_boundaries, am_hor=am_hor,
+        parameters = dict(wet_boundaries=wet_boundaries, full_rollback=full_rollback, am_hor=am_hor,
                           use_div_visc=use_div_visc, use_vort_visc=use_vort_visc,
                           div_visc_r=div_visc_r, vort_visc_r=vort_visc_r,
                           restoring_days=restoring_days, lmars2_speed=lmars2_speed,
@@ -185,19 +186,49 @@ class OceanModel:
         if self.topo['vit'].shape != (6, 30, resolution+6, resolution+6):
             raise ValueError('expected six square faces, three halo cells and 30 levels')
         self._daily = mapped(daily_forcing, mesh)
-        self._rt = mapped(density_step, mesh)
-        self._mix = mapped(mixing_step, mesh)
-        physics = dict(dtc=float(self.dtc), am_hor=self.am_hor, hmix='login01', viscosity=viscosity)
-        self._rc = mapped(partial(readyc, **physics), mesh)
-        self._bt = mapped(partial(barotropic, dtb=float(self.dtb), nbb=self.nbb, **physics), mesh)
-        self._bc = mapped(partial(baroclinic, nbb=self.nbb, lmars2_speed=lmars2_speed, **physics), mesh)
-        self._ts = mapped(partial(tracer_step, gm=self.gm, dts=float(self.dtc),
-                                  iso_ldd97=iso_ldd97, iso_bf=iso_bf, ahisop=ahisop,
-                                  gm_bf_scale=gm_bf_scale, gm_constant=gm_constant,
-                                  gamma=1. / (self.restoring_days * 86400.)), mesh)
-        self._adjust = mapped(adjust, mesh)
-        self._finite = jax.jit(lambda *xs: jax.numpy.all(
-            jax.numpy.stack([jax.numpy.all(jax.numpy.isfinite(x)) for x in xs])))
+        if full_rollback:
+            from licom import historical_ts
+            from licom.momentum.historical import initial_faces
+            self._daily = mapped(historical_ts.daily_forcing, mesh)
+            self.forcing = self._daily(self.monthly, self.topo['vit'], start_time.month, start_time.day)
+            if hot:
+                self.state['utf'], self.state['vtf'] = mapped(initial_faces, mesh)(
+                    self.state, self.topo, self.vertical, self.grid)
+            # These additional history fields are also part of a segmented restart.
+            self.state.update(prev_advx=jax.numpy.zeros_like(self.state['ub']),
+                              prev_advy=jax.numpy.zeros_like(self.state['vb']),
+                              adv_on=jax.numpy.zeros_like(self.state['isb']))
+        self.bind_stages(viscosity, mesh=mesh)
+
+    def bind_stages(self, viscosity, *, mesh=None):
+        """Share the identical kernels between the driver and a fused shard_map."""
+        p = self.physics
+        mode = p['full_rollback']
+        if mode:
+            from licom import historical_ts
+            from licom.momentum import historical
+            fast, mix, tracer = historical.barotropic, historical_ts.historical_mixing, historical_ts.tracer_step
+        else:
+            fast, mix, tracer = barotropic, mixing_step, tracer_step
+
+        def bind(fn):
+            return fn if mesh is None else mapped(fn, mesh)
+
+        self._rt = bind(density_step)
+        self._mix = bind(mix)
+        common = dict(dtc=float(self.dtc), am_hor=self.am_hor, hmix='login01', viscosity=viscosity)
+        self._rc = bind(partial(readyc, historical=mode, **common))
+        self._bt = bind(partial(fast, dtb=float(self.dtb), nbb=self.nbb, **common))
+        self._bc = bind(partial(baroclinic, nbb=self.nbb, lmars2_speed=p['lmars2_speed'],
+                                historical=mode, **common))
+        iso = {k: p[k] for k in ('iso_ldd97', 'iso_bf', 'ahisop', 'gm_bf_scale', 'gm_constant')
+               if k in p}
+        self._ts = bind(partial(tracer, gm=self.gm, dts=float(self.dtc), **iso,
+                                gamma=1. / (self.restoring_days * 86400.)))
+        self._adjust = bind(adjust)
+        def finite(*xs):
+            return jax.numpy.all(jax.numpy.stack([jax.numpy.all(jax.numpy.isfinite(x)) for x in xs]))
+        self._finite = finite if mesh is None else jax.jit(finite)
 
     def _checked_interval(self, state, forcing, count):
         """Reference policy: synchronize the seven-field finite check every step."""

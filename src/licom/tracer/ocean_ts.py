@@ -121,7 +121,7 @@ def vertical_diffusion(field, wkc, vit, vertical):
 
 def tracer_ts(t, s, tb, sb, uu_tracer, vv_tracer, h0_tracer, akt_t, akt_s, forcing,
               topo, vertical, grid, *, dts, gamma, ext_scalar, sync=None, ist=0, ws=None,
-              gm_vertical=None, isoflux=None):
+              gm_vertical=None, isoflux=None, historical=False):
     """Return the fields after tracer_TS, before the separate convection call.
 
     Inputs have shape (tile,z,i,j) or (tile,i,j). TB and SB exclude the
@@ -148,8 +148,13 @@ def tracer_ts(t, s, tb, sb, uu_tracer, vv_tracer, h0_tracer, akt_t, akt_s, forci
     penetrate = penetration(forcing["swv"], vit, vertical)
     heat = (forcing["swv"] + forcing["nswv"]) * _OD0CP * (1.0 - forcing["seaice"])
 
+    if historical:
+        from ..historical_advection import advection_tracer as advect
+    else:
+        advect = advection_tracer
+
     def update(field, base, wkc, dt, n):
-        tf = advection_tracer(field, uu_tracer, vv_tracer, ws, topo, vertical, grid, sync=sync)
+        tf = advect(field, uu_tracer, vv_tracer, ws, topo, vertical, grid, sync=sync)
         if isoflux is not None:
             tf = isoflux(t, s, tf, n)
         if n == 1:
@@ -157,7 +162,11 @@ def tracer_ts(t, s, tb, sb, uu_tracer, vv_tracer, h0_tracer, akt_t, akt_s, forci
             stf = heat + gamma * (forcing["sst"] - field[:, 0]) / odzp[0]
         else:
             stf = gamma * (forcing["sss"] - field[:, 0]) / odzp[0]
-        dz = vertical_diffusion(field, wkc, vit, vertical)
+        # Historical temperature and salinity omit the explicit half of
+        # background mixing. GM90 retains its explicit and implicit halves.
+        explicit = gm_vertical if historical else wkc
+        dz = (jnp.zeros_like(field) if explicit is None else
+              vertical_diffusion(field, explicit, vit, vertical))
         stf = jnp.where(kmt > 0, stf, 0)
         tf = (tf + dz).at[:, 0].add(stf * 0.5 * odzp[0])
         rhs = base + dt * tf * vit

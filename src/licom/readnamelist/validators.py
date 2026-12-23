@@ -33,6 +33,12 @@ def validate_physics(options):
     for key, value in options.items():
         if not isfinite(value) or value < 0:
             raise ValueError(f"{key} must be finite and nonnegative")
+    if options.get("full_rollback", False):
+        if options["wet_boundaries"] or options["am_hor"] != 0:
+            raise ValueError("full_rollback requires native coasts and am_hor=0")
+        if not any(viscosity_rates(*(options[k] for k in (
+                "use_div_visc", "use_vort_visc", "div_visc_r", "vort_visc_r")))):
+            raise ValueError("full_rollback requires a positive divergence or vorticity rate")
     if options["restoring_days"] == 0:
         raise ValueError("restoring_days must be positive")
 

@@ -150,11 +150,16 @@ def hmix_momentum(u, v, grid, *, dtc, am_hor, hmix="dkrz", topo=None):
     return viscosity(u), viscosity(v)
 
 
-def get_dl(state, topo, vertical, grid, *, dtc, am_hor, hmix="dkrz", sync=None, viscosity=None):
+def get_dl(state, topo, vertical, grid, *, dtc, am_hor, hmix="dkrz", sync=None, viscosity=None,
+           historical_start=None):
     """Reconstruct velocities before advection and horizontal viscosity."""
     u, v, h0 = state["u"], state["v"], state["h0"]
-    edges = initial_transports(state["ub"], state["vb"], h0, u, v, grid["a_gct"],
-                               grid["a_sina"], vertical["dzp"], topo, sync=sync)
+    if historical_start is None:
+        edges = initial_transports(state["ub"], state["vb"], h0, u, v, grid["a_gct"],
+                                   grid["a_sina"], vertical["dzp"], topo, sync=sync)
+    else:
+        from .historical import transports
+        edges = transports(state, topo, vertical, grid, start=historical_start, sync=sync)
     # utf/vtf are persistent tracer transports. Only input_restart initializes them.
     del edges["utf"], edges["vtf"]
     ws = upwell(edges["uu_cx"], edges["vv_cy"], h0, topo, vertical, grid, sync=sync)
@@ -226,12 +231,17 @@ def verticalvis(u, v, dlu, dlv, su, sv, akmt, topo, vertical, grid, *, aidif=0.5
 
 
 def readyc(state, forcing, akmt, topo, vertical, grid, *, dtc, am_hor, aidif=0.5,
-           hmix="dkrz", sync=None, viscosity=None):
+           hmix="dkrz", sync=None, viscosity=None, historical=False):
     """Return readyc updates for an externally calculated mixing coefficient."""
     su, sv = forcing["su"], forcing["sv"]
     dl = get_dl(state, topo, vertical, grid, dtc=dtc, am_hor=am_hor, hmix=hmix, sync=sync,
-                viscosity=viscosity)
-    dlb = get_dlb(state, dl, su, sv, topo, vertical, grid)
+                viscosity=viscosity, historical_start=True if historical else None)
+    if historical:
+        # Use the saved final fast-stage tendency, including across day boundaries.
+        previous = dict(dl, advx=state['prev_advx'], advy=state['prev_advy'])
+        dlb = get_dlb(state, previous, su, sv, topo, vertical, grid)
+    else:
+        dlb = get_dlb(state, dl, su, sv, topo, vertical, grid)
     if 'open_x' in topo:
         # Keep the 3-D depth mean and the time-varying external-mode
         # correction, without applying the initial 2-D viscosity twice.
@@ -246,6 +256,12 @@ def readyc(state, forcing, akmt, topo, vertical, grid, *, dtc, am_hor, aidif=0.5
                            dl["ub_cy"], dl["vb_cx"], dl["vb_cy"], grid, kmt=topo["kmt"])
         dlb["dlub"] -= fx
         dlb["dlvb"] -= fy
+    if historical:
+        # At cold start there is no previous column tendency to remove.
+        # Fast stages still include both stresses on the very first step.
+        for axis, key in (('x', 'dlub'), ('y', 'dlvb')):
+            stress = (dlb['sbc'+axis] - dlb['bbc'+axis]) * topo['ohbt']
+            dlb[key] = jnp.where(state['adv_on'] > 0, dlb[key], stress)
     dlu, dlv = verticalvis(state["u"], state["v"], dl["dlu"], dl["dlv"], su, sv,
                            akmt, topo, vertical, grid, aidif=aidif)
     return {**dl, **dlb, "dlu": dlu, "dlv": dlv, "akmt": akmt,

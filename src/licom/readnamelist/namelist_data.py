@@ -101,6 +101,7 @@ class Namelist(TimeConfig, LoaderMixin):
     ts: str = field(default="", metadata={"section": "input", "raw": True, "when": {"hot": False}})
 
     # [physics] order also establishes which controls are active while parsing.
+    full_rollback: bool = field(default=False, metadata={"section": "physics"})
     wet_boundaries: bool = field(default=False, metadata={"section": "physics"})
     use_div_visc: int = field(default=0, metadata={"section": "physics", "shared": True})
     use_vort_visc: int = field(default=0, metadata={"section": "physics", "shared": True})
