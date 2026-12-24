@@ -191,14 +191,15 @@ class OceanHaloTests(unittest.TestCase):
                 a = jnp.where(inner[:, None, None], a, 0)
                 mask = ModelCommunication.update_domain(mask)
                 scalar = ext_scalar(a, weights, i, j, parts, parts, mask, tables)
+                rollback = ext_scalar(a, weights, i, j, parts, parts, mask, tables, corner_mask=mask)
                 uv = ext_vector(a[:, 0], a[:, 1], weights, i, j, c2l, c2l.swapaxes(-1,-2), inner,
                                 1-inner, parts, parts, corners=tables)
-                return scalar, jnp.stack(uv, axis=1)
+                return scalar, jnp.stack(uv, axis=1), rollback
 
             spec = P("tile", None, None, "y", "x")
             inputs = (spec, P("tile", None, "y", "x"), P("tile", "y", "x"),
                       P("tile", "y", "x"), P("tile"), P("tile", "y", "x"))
-            mapped = shard_map(exchange, mesh=mesh, in_specs=inputs, out_specs=(spec, spec),
+            mapped = shard_map(exchange, mesh=mesh, in_specs=inputs, out_specs=(spec, spec, spec),
                                check_rep=False)
             with patch("licom.kernel.cube.Communication", ModelCommunication):
                 weights = np.moveaxis(pack(np.moveaxis(coef, -1, 1), parts), 1, -1)

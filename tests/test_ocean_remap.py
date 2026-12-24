@@ -15,6 +15,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from licom.initial.topography import build_topography
+from licom.momentum import bclinic
 from licom.operators import ocean_remap as remap
 
 
@@ -63,6 +64,39 @@ class OceanRemapTests(unittest.TestCase):
                 self.assertEqual(field.shape, reference.shape)
                 self.assertEqual(field.dtype, reference.dtype)
                 self.assertEqual(np.asarray(field).tobytes(), np.asarray(reference).tobytes())
+
+    def test_lmars_zero_speed_derivatives(self):
+        ub, vb, h, _, _, _, _, _, topo = example(1)
+        wet = topo['vit'][:, 0]
+        u, v = ub * wet, vb * wet
+        grid = dict(rdx=np.ones_like(h), rdy=np.ones_like(h))
+
+        def pressure(eta):
+            cx, cy = remap.get_celerity(eta, topo)
+            return bclinic.lmars_pgf(u, v, cx, cy, topo, grid)
+
+        @jax.jit
+        def derivatives(eta):
+            speed, dspeed = jax.jvp(lambda x: remap.get_celerity(x, topo), (eta,), (wet,))
+            _, tangent = jax.jvp(pressure, (eta,), (wet,))
+            _, pullback = jax.vjp(pressure, eta)
+            return speed, dspeed, tangent, pullback((u, v))[0]
+
+        flags = topo['boundary_x'], topo['boundary_y']
+        dedge = remap.scalar_edges(wet, *flags)
+        for eta in (np.zeros_like(h), h * wet):
+            speed, dspeed, tangent, adjoint = derivatives(eta)
+            edges = remap.scalar_edges(eta, *flags)
+            for i, depth in enumerate((topo['dzph_x'], topo['dzph_y'])):
+                c = np.sqrt(np.maximum(remap.GRAVITY * (edges[i] + depth), 0))
+                dc = np.divide(.5 * remap.GRAVITY * dedge[i], c,
+                               out=np.zeros_like(c), where=c > 0)
+                np.testing.assert_allclose(speed[i], c, rtol=TOL, atol=TOL)
+                np.testing.assert_allclose(dspeed[i], dc, rtol=TOL, atol=TOL)
+            self.assertTrue(np.all(np.isfinite(tangent)))
+            self.assertTrue(np.all(np.isfinite(adjoint)))
+            np.testing.assert_allclose(np.vdot(tangent, (u, v)), np.vdot(wet, adjoint),
+                                       rtol=TOL, atol=TOL)
 
     def test_ordered_column_sum(self):
         shape = (3, 30, 198, 198)

@@ -182,7 +182,8 @@ class OceanModel:
         self.files, self.restart_path, self.grid_path = files, restart, grid_path
         mesh, self.vertical, self.topo, self.monthly, self.forcing, self.state = prepare_ocean(
             files, self.grid, restart, month=start_time.month, day=start_time.day, devices=devices,
-            halo_backend=halo_backend, diagnostics=False, wet_boundaries=wet_boundaries)
+            halo_backend=halo_backend, diagnostics=False, wet_boundaries=wet_boundaries,
+            wet_corners=full_rollback)
         if self.topo['vit'].shape != (6, 30, resolution+6, resolution+6):
             raise ValueError('expected six square faces, three halo cells and 30 levels')
         self._daily = mapped(daily_forcing, mesh)
@@ -225,7 +226,7 @@ class OceanModel:
                if k in p}
         self._ts = bind(partial(tracer, gm=self.gm, dts=float(self.dtc), **iso,
                                 gamma=1. / (self.restoring_days * 86400.)))
-        self._adjust = bind(adjust)
+        self._adjust = bind(partial(adjust, wet_corners=True) if mode else adjust)
         def finite(*xs):
             return jax.numpy.all(jax.numpy.stack([jax.numpy.all(jax.numpy.isfinite(x)) for x in xs]))
         self._finite = finite if mesh is None else jax.jit(finite)

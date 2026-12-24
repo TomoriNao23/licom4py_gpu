@@ -2,6 +2,10 @@
 
 [settings.py](settings.py) 选择 C768、30 层、三格 halo，拉伸中心为 146°E、35°N，拉伸因子为 0.3。3.75 km 指加密区的近似分辨率。试验使用历史海岸处理、正压 RK3、历史温盐平流及逐日强迫。散度与涡度黏性系数均为 0.005，常规水平动量黏性为零，GM90 关闭。正压和斜压步长分别为 5 秒和 100 秒。
 
+在 `full_rollback=True` 下，温盐、海面高度等标量在立方球每个面四个 3×3 角点区使用 `wet_boundaries` 的湿点插值。非对角位置只使用有正权重的湿点。对角位置在两个方向的四点模板都完整时保留四阶外推，支持不完整时只对相邻的有效样本求平均，没有有效近邻时填 0。该规则只改动角点，普通边界、速度旋转、几何场及历史动量格式保持原样。从旧版本的完整状态重启时，应先按新规则重新生成标量角点，保留面内数据和跨步历史量。
+
+历史正压 LMARS 使用一次重力加速度将海面高度差换算为压力势差。波速为零时采用零导数，避免在干格上计算平方根的奇异导数。正波速处沿用原解析导数，正向公式不变。
+
 从 2000 年 1 月 1 日起冷启动，目标为 2007 年 1 月 1 日，共 2,557 天。第 731 天结束时强制分段。下一段重建输运面速度，并在第一步重置上一步正压平流的使用标志，黏性系数保持不变。其他时段从存档恢复时继续使用上一步平流。
 
 [分块驱动](dynamics.py) 调用仓库中的 `OceanModel.bind_stages` 和 `full_rollback` 历史核。3 卡时每卡负责两个面。24 卡时每面切成 2×2 块，在三个动量阶段的黏性差分之前，都通过 [split_viscosity](../c1536/bridge.py) 同步 C/D 网格的横向邻点。整面 namelist 入口与该分布式驱动分开使用。
@@ -70,6 +74,7 @@ export JAX_PLATFORMS=cpu JAX_ENABLE_X64=1 LICOM_HALO_BACKEND=jax
 python -m unittest experiments.str500_dv200.test_driver
 python -m experiments.str500_dv200.test_remap --jax
 python -m unittest discover -s tests -p test_full_rollback.py
+PYTHONPATH="src:tests:." JAX_ENABLE_X64=1 JAX_NUM_CPU_DEVICES=24 python -m unittest test_rollback_corners test_ocean_halo test_ocean_remap
 for n in 3 24; do
   XLA_FLAGS=--xla_force_host_platform_device_count=$n python -m experiments.str500_dv200.check_layout
 done

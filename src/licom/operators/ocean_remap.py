@@ -198,7 +198,10 @@ def get_celerity(h0, topo):
             here = topo['dzph']
             depth = jnp.where(depth > 0, depth, jnp.maximum(here, jnp.roll(here, 1, axis)))
         c2 = GRAVITY * (h + depth)
-        return jnp.sqrt(jnp.where(c2 >= 0, c2, 0))
+        # A zero-speed face has zero tangent. Keep sqrt away from zero even
+        # on the inactive branch, where its JVP and VJP would divide by zero.
+        moving = c2 > 0
+        return jnp.where(moving, jnp.sqrt(jnp.where(moving, c2, 1)), 0)
 
     return speed(hx, topo["dzph_x"], -2), speed(hy, topo["dzph_y"], -1)
 

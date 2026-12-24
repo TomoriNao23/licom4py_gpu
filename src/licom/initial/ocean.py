@@ -16,7 +16,7 @@ def pad_tiles(field):
     return jnp.pad(field, [(0, 0)] * (field.ndim - 2) + [(3, 3), (3, 3)])
 
 
-def exchanges(grid, px=1, py=1, *, topo=None, surface=False):
+def exchanges(grid, px=1, py=1, *, topo=None, surface=False, wet_corners=False):
     """Use physical corner tables and the configured face communication backend."""
     common = grid['k2e_coef'], grid['k2e_loc_i'], grid['k2e_loc_j']
     corners = tuple(grid['k2e_' + key + '_corner_' + axis]
@@ -36,7 +36,11 @@ def exchanges(grid, px=1, py=1, *, topo=None, surface=False):
 
     def scalar(field, mask=None, *, wet_mask=None):
         if not active:
-            return ext_scalar(field, *common, px, py, mask=mask, corners=corners, wet_mask=wet_mask)
+            # Scalar vertices only. In particular do not enable coastal
+            # pressure, velocity or topography changes for full rollback.
+            raw = masks(field)[0] if wet_corners else None
+            return ext_scalar(field, *common, px, py, mask=mask, corners=corners,
+                              wet_mask=wet_mask, corner_mask=raw)
         raw, wet = masks(field)
         result = ext_scalar(jnp.where(wet, field, 0), *common, px, py,
                             corners=corners, wet_mask=raw)
@@ -103,9 +107,9 @@ def initial_state(fields, topo, scalar, vector, *, diagnostics=True, dzp=None):
     return state
 
 
-def initialize(fields, topo, vertical, grid, *, diagnostics=True):
+def initialize(fields, topo, vertical, grid, *, diagnostics=True, wet_corners=False):
     """Expose all restart intermediates for verification, or just the integration state."""
-    state = initial_state(fields, topo, *exchanges(grid, topo=topo),
+    state = initial_state(fields, topo, *exchanges(grid, topo=topo, wet_corners=wet_corners),
                           diagnostics=diagnostics, dzp=vertical['dzp'])
     transport = initial_transports(state['ub'], state['vb'], state['h0'], state['u'], state['v'],
                                    grid['a_gct'], grid['a_sina'], vertical['dzp'], topo)
@@ -127,8 +131,9 @@ def rotate_monthly(monthly, topo, a_l2c, scalar, vector):
     return dict(su=su, sv=sv, **out)
 
 
-def prepare_forcing(monthly, topo, grid):
-    return rotate_monthly(monthly, topo, grid['a_l2c'], *exchanges(grid, topo=topo, surface=True))
+def prepare_forcing(monthly, topo, grid, *, wet_corners=False):
+    exchange = exchanges(grid, topo=topo, surface=True, wet_corners=wet_corners)
+    return rotate_monthly(monthly, topo, grid['a_l2c'], *exchange)
 
 
 def daily_forcing(monthly, vit, month, day):

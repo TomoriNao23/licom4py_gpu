@@ -124,29 +124,35 @@ def _expand_after_tile(array, ndim):
 
 
 def cube_rmp(var, coef, loc_i_local, loc_j_local, px, py, mask=None, corners=None,
-             wet_mask=None):
+             wet_mask=None, corner_mask=None):
     """Remap an exchanged (tile, ..., i, j) field at physical face boundaries.
 
-    Both mask options expect already exchanged halos and may omit packed
+    Mask arguments expect already exchanged halos and may omit packed
     tracer axes. Use mask for the original LICOM4 scalar scheme or wet_mask
     for binary ocean masks, including at the physical cube vertices.
+    corner_mask selects the same wet vertex reconstruction for full rollback,
+    while retaining the original masked or unmasked straight edges.
     The optional corner tuple holds k2e_loc_corner_x,
     k2e_loc_corner_y, k2e_coef_corner_x and k2e_coef_corner_y, each shaped
     (tile, 6, 6, 4), with global Fortran integer locations. Without this
     tuple the W92 nearest-row vertex extension is retained.
     """
-    if wet_mask is not None and mask is not None:
-        raise ValueError("use only one of mask and wet_mask")
+    if wet_mask is not None and (mask is not None or corner_mask is not None):
+        raise ValueError("wet_mask cannot be combined with mask or corner_mask")
+    if corner_mask is not None and corners is None:
+        raise ValueError("corner_mask requires physical vertex tables")
     # Axis 0 holds the local faces; any packed field axes follow it.
     if var.ndim > 3:
         if mask is not None:
             mask = jnp.broadcast_to(_expand_after_tile(mask, var.ndim), var.shape)
         if wet_mask is not None:
             wet_mask = jnp.broadcast_to(_expand_after_tile(wet_mask, var.ndim), var.shape)
+        if corner_mask is not None:
+            corner_mask = jnp.broadcast_to(_expand_after_tile(corner_mask, var.ndim), var.shape)
         axes = (1, None, None, None, None, None, 1 if mask is not None else None,
-                None, 1 if wet_mask is not None else None)
+                None, 1 if wet_mask is not None else None, 1 if corner_mask is not None else None)
         return jax.vmap(cube_rmp, in_axes=axes, out_axes=1)(
-            var, coef, loc_i_local, loc_j_local, px, py, mask, corners, wet_mask
+            var, coef, loc_i_local, loc_j_local, px, py, mask, corners, wet_mask, corner_mask
         )
 
     ix = jax.lax.axis_index("x")
@@ -160,10 +166,16 @@ def cube_rmp(var, coef, loc_i_local, loc_j_local, px, py, mask=None, corners=Non
         lo = jnp.take_along_axis(data, index, axis=axis)
         hi = jnp.take_along_axis(data, index + 1, axis=axis)
         w0, w1 = weights[..., 0], weights[..., 1]
-        if wet_mask is not None:
-            wet = wet_mask[strip]
-            return _wet_pair(lo, hi, jnp.take_along_axis(wet, index, axis=axis),
-                             jnp.take_along_axis(wet, index + 1, axis=axis), weights)
+        if wet_mask is not None or corner_mask is not None:
+            wet = (corner_mask if corner_mask is not None else wet_mask)[strip]
+            pair = _wet_pair(lo, hi, jnp.take_along_axis(wet, index, axis=axis),
+                            jnp.take_along_axis(wet, index + 1, axis=axis), weights)
+            if wet_mask is not None:
+                return pair
+        original = legacy_edge(lo, hi, w0, w1, index, axis, strip)
+        return (original, *pair) if corner_mask is not None else original
+
+    def legacy_edge(lo, hi, w0, w1, index, axis, strip):
         if mask is None:
             return w0 * lo + w1 * hi
         wet = mask[strip]
@@ -189,7 +201,9 @@ def cube_rmp(var, coef, loc_i_local, loc_j_local, px, py, mask=None, corners=Non
         def complete_edge(strip, region, indices, axis, active):
             data, index, weights = edge_inputs(var, strip, region, indices)
             original = jax.lax.slice_in_dim(data, h, data.shape[axis] - h, axis=axis)
-            if wet_mask is not None:
+            if corner_mask is not None:
+                original = original, original, jnp.zeros(original.shape, jnp.uint8)
+            elif wet_mask is not None:
                 # Only a physical vertex consumes the extra support data.
                 original = original, jnp.zeros(original.shape, jnp.uint8)
             return jax.lax.cond(
@@ -215,17 +229,22 @@ def cube_rmp(var, coef, loc_i_local, loc_j_local, px, py, mask=None, corners=Non
             return jnp.concatenate((left, middle, right), axis=-1)
 
         support = None
-        if wet_mask is not None:
+        if corner_mask is not None:
+            # Even an unmasked cold start needs wet edge samples to construct
+            # its vertices. Keep the historical strips for the final assembly.
+            original, strips, counts = zip(*strips)
+        elif wet_mask is not None:
             strips, counts = zip(*strips)
-            if corners is not None:
-                support = assemble(jnp.zeros(var.shape, jnp.uint8), *counts)
+        vertex_mask = corner_mask if corner_mask is not None else wet_mask
+        if vertex_mask is not None and corners is not None:
+            support = assemble(jnp.zeros(var.shape, jnp.uint8), *counts)
         field = assemble(var, *strips)
         if corners is not None:
-            return _remap_corners(
+            field = _remap_corners(
                 var, field, coef, loc_i_local, loc_j_local, corners, ix, iy, px, py,
-                wet_mask, support
+                vertex_mask, support
             )
-        return field
+        return assemble(field, *original) if corner_mask is not None else field
 
     def write_region(field, region, values, active):
         return jax.lax.cond(active, lambda v: v.at[region].set(values), lambda v: v, field)
@@ -268,10 +287,11 @@ def _relay_remapped_corners(field, mesh_axis, axis):
 
 
 def ext_scalar(var, coef, loc_i_local, loc_j_local, px, py, mask=None, corners=None,
-               *, wet_mask=None):
+               *, wet_mask=None, corner_mask=None):
     """Exchange and remap scalars, then relay ocean edges on split faces."""
     var = Communication.update_domain(var)
-    var = cube_rmp(var, coef, loc_i_local, loc_j_local, px, py, mask, corners, wet_mask)
+    var = cube_rmp(var, coef, loc_i_local, loc_j_local, px, py, mask, corners, wet_mask,
+                   corner_mask)
     if corners is not None or mask is not None or wet_mask is not None:
         if px > 1:
             var = _relay_remapped_corners(var, "x", -1)

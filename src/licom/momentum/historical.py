@@ -92,7 +92,7 @@ def transports(state, topo, vertical, grid, *, start, sync=None):
 def barotropic(state, topo, grid, *, nbb, dtb, dtc, am_hor, hmix, viscosity=None):
     if viscosity is None or am_hor != 0 or 'open_x' in topo:
         raise ValueError('Missing RK3 viscosity')
-    scalar, vector = bclinic.exchanges(grid, topo=topo)
+    scalar, vector = bclinic.exchanges(grid, topo=topo, wet_corners=True)
     wet = topo['vit'][:, 0]
     mass_topo = {k: topo[k] for k in ('vit', 'dzph_x', 'dzph_y')}
     grad_topo = {k: topo[k] for k in ('vit', 'boundary_x', 'boundary_y')}

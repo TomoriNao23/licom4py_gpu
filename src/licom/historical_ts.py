@@ -55,7 +55,7 @@ def tracer_step(state, mixing, forcing, topo, vertical, grid, *, gm=False,
     """Use the archive advection and diffusion rules with optional GM90."""
     from .tracer.ocean_ts import tracer_ts
 
-    scalar, _ = ocean_driver.exchanges(grid, topo=topo)
+    scalar, _ = ocean_driver.exchanges(grid, topo=topo, wet_corners=True)
     options = {}
     if gm:
         from . import isopyc
